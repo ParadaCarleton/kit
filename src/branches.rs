@@ -135,8 +135,9 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
         eprintln!("branches: cannot finish looking for moved workspaces: {error}");
     }
     folders.retain(|folder| !workspaces.iter().any(|workspace| workspace.root.as_ref() == Some(folder)));
+    folders.sort();
     let main_store = root.join(".jj/repo").canonicalize()?;
-    let mut moved: HashMap<String, PathBuf> = HashMap::new();
+    let mut moved: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for folder in folders {
         let Ok(store) = store(&folder) else {
             eprintln!("branches: jj cannot open the workspace in {}, whose `.jj/repo` names no repository: it can be one that has no folder", folder.display());
@@ -147,7 +148,7 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
                 .and_then(|name| serde_json::from_str::<String>(&name).map_err(|error| fail(1, format!("jj workspace list returned invalid JSON: {error}"))));
             match name {
                 Ok(name) => {
-                    moved.insert(name, folder);
+                    moved.entry(name).or_default().push(folder);
                 }
                 Err(error) => eprintln!("branches: cannot identify the workspace in {}: {error}", folder.display()),
             }
@@ -155,8 +156,14 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
     }
     for (name, recorded) in missing {
         let recorded = recorded.display();
-        match moved.get(name) {
-            Some(folder) => eprintln!("branches: workspace {name} is in {}, but jj records {recorded}: move the folder back, or link the old path to it", folder.display()),
+        match moved.get(name).map(Vec::as_slice) {
+            Some([folder]) => eprintln!("branches: workspace {name} is in {}, but jj records {recorded}: move the folder back, or link the old path to it", folder.display()),
+            Some(folders) => {
+                eprintln!("branches: several folders claim workspace {name}; jj records {recorded}:");
+                for folder in folders {
+                    eprintln!("  {}", folder.display());
+                }
+            }
             None => {
                 let advice = if name.starts_with(|first: char| first.is_ascii_alphanumeric())
                     && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))

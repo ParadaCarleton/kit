@@ -302,6 +302,18 @@ def test_forget_advice_does_not_split_a_workspace_name(repository: Repository) -
     assert "jj workspace forget gone live" not in done.stderr
 
 
+def test_moved_workspace_with_a_copy_reports_both_folders(repository: Repository) -> None:
+    r = repository
+    recorded = r.workspace("feature")
+    backup = r.path("backup")
+    moved = recorded.rename(r.path("feature-moved"))
+    shutil.copytree(moved, backup, symlinks=True)
+    done = r.run()
+    assert done.returncode == 0, done.stderr
+    assert f"several folders claim workspace feature; jj records {recorded}:\n  {backup}\n  {moved}\n" in done.stderr
+    assert "move the folder back" not in done.stderr
+
+
 def test_cannot_open_one_moved_folder_but_still_lists_all_workspaces(repository: Repository) -> None:
     r = repository
     broken = r.workspace("broken").rename(r.path("broken-moved"))
