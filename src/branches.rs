@@ -157,7 +157,16 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
         let recorded = recorded.display();
         match moved.get(name) {
             Some(folder) => eprintln!("branches: workspace {name} is in {}, but jj records {recorded}: move the folder back, or link the old path to it", folder.display()),
-            None => eprintln!("branches: workspace {name} has no folder at {recorded}: if that folder was deleted, run `jj workspace forget {name}`"),
+            None => {
+                let advice = if name.starts_with(|first: char| first.is_ascii_alphanumeric())
+                    && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                {
+                    format!("run `jj workspace forget {name}`")
+                } else {
+                    "give its exact workspace name to jj workspace forget".to_owned()
+                };
+                eprintln!("branches: workspace {name} has no folder at {recorded}: if that folder was deleted, {advice}");
+            }
         }
     }
     Ok(())

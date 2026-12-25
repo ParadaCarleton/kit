@@ -289,6 +289,19 @@ def test_moved_workspaces_can_share_a_working_copy_commit(repository: Repository
     assert f"workspace right is in {right_moved}, but jj records {right}:" in done.stderr
 
 
+def test_forget_advice_does_not_split_a_workspace_name(repository: Repository) -> None:
+    r = repository
+    r.workspace("gone")
+    r.workspace("live")
+    missing = r.workspace("gone live")
+    shutil.rmtree(missing)
+    done = r.run()
+    assert done.returncode == 0, done.stderr
+    assert f"workspace gone live has no folder at {missing}:" in done.stderr
+    assert "give its exact workspace name to jj workspace forget" in done.stderr
+    assert "jj workspace forget gone live" not in done.stderr
+
+
 def test_cannot_open_one_moved_folder_but_still_lists_all_workspaces(repository: Repository) -> None:
     r = repository
     broken = r.workspace("broken").rename(r.path("broken-moved"))
