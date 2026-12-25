@@ -3,6 +3,7 @@ import errno
 import fcntl
 import http.server
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -644,8 +645,11 @@ def test_a_commit_it_cannot_identify_is_named_in_the_last_line(workspace: tuple[
     hide = 'case " $* " in *" op log "*"attributes.contains("*) exit 0 ;; esac\nexec "$TOOL" "$@"'
     done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("jj", hide, tmp_path / "hide", env))
     assert done.returncode == 1, done.stderr
-    assert "The edits are in a local commit: find it with `jj log -r @-`" in done.stderr.splitlines()[-1]
-    assert run(["jj", "file", "show", "-r", "@-", "added.md"], repo, env).stdout == "edit\n"
+    named = re.search(r"The edits are in the local commit of change (\w+): see `jj show \1`\.$", done.stderr.splitlines()[-1])
+    assert named is not None, done.stderr
+    assert run(["jj", "rebase", "-r", "@", "-d", "main"], repo, env).returncode == 0  # what the next run does first
+    assert not (repo / "added.md").exists()
+    assert run(["jj", "file", "show", "-r", named[1], "added.md"], repo, env).stdout == "edit\n"
     assert main_files(repo, env) == {"base.md"}
 
 
