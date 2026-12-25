@@ -3,7 +3,7 @@
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
 //! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
-use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, read_bytes, token};
+use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
 use rustix::fs::{FlockOperation, fcntl_lock};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -121,21 +121,24 @@ fn check_edits(files: &[Named]) -> Outcome {
 
 /// Commit the files and return the commit's id, read at the commit's own operation: other workspaces run jj at any time,
 /// so that operation need not be the newest one.
-fn commit_files(message: &str, files: &[Named]) -> Outcome<String> {
+fn commit_files(message: &str, files: &[Named], progress: &mut Progress) -> Outcome<String> {
     let token = token("main-commit");
     let setting = format!("main-commit.token='{token}'");
     quiet(&with_filesets(&["jj", "commit", "-m", message, "--config", &setting], files))?;
-    let lookup = format!(r#"if(!snapshot && attributes.contains("{token}"), id ++ "\n")"#);
+    // The next run rebases this checkout onto main, which takes the committed edits off the disk.
+    progress.hint = String::from(" Nothing was pushed. The edits are in a local commit: find it with `jj log -r @-` before a rerun.");
+    let lookup = format!(r#"if({}, id ++ "\n")"#, carries(&token));
     let mut operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &lookup])?;
     if operations.is_empty() {
         // Search older operations if a delay pushed the commit out of the recent log.
         operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-T", &lookup])?;
     }
-    let found: Vec<&str> = operations.lines().filter(|line| !line.is_empty()).collect();
-    let [operation] = found[..] else {
-        return Err(fail(1, format!("main-commit: found {} operations for the commit. Inspect the operation log before retrying.", found.len())));
+    let Some(operation) = operations.lines().next() else {
+        return Err(fail(1, "main-commit: found no operation for the commit. Inspect the operation log before retrying."));
     };
-    read(&["jj", "--at-op", operation, "log", "-r", "exactly(@-, 1)", "--no-graph", "-T", "commit_id"])
+    let commit = read(&["jj", "--at-op", operation, "log", "-r", "exactly(@-, 1)", "--no-graph", "-T", "commit_id"])?;
+    progress.hint.clear();
+    Ok(commit)
 }
 
 /// Refuse a commit that jj changed between the checks on disk and the commit: a moved parent, a conflict or an emptied file.
@@ -213,7 +216,7 @@ fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
         return Err(fail(1, format!("main-commit: rebasing onto main left a conflict in {conflicted}; resolve it, then rerun; nothing pushed")));
     }
     check_edits(&files)?;
-    let target = commit_files(message, &files)?;
+    let target = commit_files(message, &files, progress)?;
     progress.unpushed = Some(target.clone());
     check_commit(&target, &base, &files)?;
     push(&target, progress)

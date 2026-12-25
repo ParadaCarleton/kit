@@ -109,6 +109,14 @@ pub fn token(prefix: &str) -> String {
     format!("{prefix}-{}-{nanoseconds}", std::process::id())
 }
 
+/// The jj template condition for an operation of the command that carried `token`. The newest such operation is the command's
+/// own: when two commands end at once, the next one reconciles their operations first, under its own arguments. The condition
+/// splits the token, because a search for it can be that next command and must not find itself.
+pub fn carries(token: &str) -> String {
+    let (head, tail) = token.split_at(token.len() / 2);
+    format!(r#"!snapshot && attributes.contains("{head}" ++ "{tail}")"#)
+}
+
 /// Stop an HTTP transfer of Git after a silent minute, in this process and its children. A caller can set the interval in seconds.
 pub fn limit_silent_http() -> Outcome {
     let seconds = std::env::var("GIT_HTTP_LOW_SPEED_TIME").ok().filter(|text| !text.is_empty()).unwrap_or_else(|| "60".to_owned());

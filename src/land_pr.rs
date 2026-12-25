@@ -2,7 +2,7 @@
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
-use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, show, token};
+use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
 use std::path::Path;
 
@@ -102,11 +102,11 @@ impl Rebase {
     /// Find the bookmark in this rebase's operation and check its original target.
     fn landing(&self, bookmark: &str, checked: &str) -> Outcome<Landing> {
         let lookup = format!(
-            r#"if(!snapshot && attributes.contains("{}"), id ++ " " ++ parents.map(|p| p.id()).join(" ") ++ "\n")"#,
-            self.token
+            r#"if({}, id ++ " " ++ parents.map(|p| p.id()).join(" ") ++ "\n")"#,
+            carries(&self.token)
         );
         let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", RECENT_OPERATIONS, "-T", &lookup])?;
-        let ids: Vec<&str> = operations.split_whitespace().collect();
+        let ids: Vec<&str> = operations.lines().next().unwrap_or("").split_whitespace().collect();
         let [operation, parent] = ids.as_slice() else {
             return Err(refuse("could not identify this rebase and its parent; inspect the operation log before retrying"));
         };
@@ -119,8 +119,8 @@ impl Rebase {
     /// Undo the rebase and return the failure `reason`. A no-op rebase can leave another session's operation newest.
     fn abort(&self, reason: &str) -> Failure {
         let template = format!(
-            r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ if(!snapshot && attributes.contains("{}"), "owned", "other")"#,
-            self.token
+            r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ if({}, "owned", "other")"#,
+            carries(&self.token)
         );
         let newest = match read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", &template]) {
             Ok(newest) => newest,

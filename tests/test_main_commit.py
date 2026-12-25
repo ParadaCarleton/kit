@@ -612,6 +612,43 @@ def test_another_workspaces_operation_after_the_commit_does_not_stop_the_push(
     assert main_files(repo, env) == {"base.md", "added.md"}
 
 
+@pytest.mark.parametrize("split", ["before-the-commit", "after-the-commit"])
+def test_it_lands_beside_a_command_that_ends_at_the_same_time(
+    workspace: tuple[Path, dict[str, str]], tmp_path: Path, split: str,
+) -> None:
+    """Regression: jj reconciled the two operations under the arguments of the search for the commit, so the search found itself."""
+    repo, env = workspace
+    (repo / "added.md").write_text("edit\n")
+    beside = '"$TOOL" --at-op "$OPERATION" bookmark create beside -r main || exit\n'
+    steps = f'"$TOOL" bookmark create first -r main || exit\n{beside}"$TOOL" "$@"' if split == "before-the-commit" else f'"$TOOL" "$@" || exit\n{beside}'
+    race = (
+        'if [ "$1" = commit ]; then\n'
+        '    OPERATION=$("$TOOL" op log --no-graph -n 1 -T id) || exit\n'
+        f"{steps}\n"
+        "    exit\n"
+        "fi\n"
+        'exec "$TOOL" "$@"'
+    )
+    done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("jj", race, tmp_path / "race", env))
+    assert done.returncode == 0, done.stderr
+    operations = run(["jj", "op", "log", "--no-graph", "-T", 'if(parents.len() > 1, "reconciled\n")'], repo, env).stdout
+    assert operations == "reconciled\n"
+    assert main_files(repo, env) == {"base.md", "added.md"}
+    assert (repo / "added.md").read_text() == "edit\n"
+
+
+def test_a_commit_it_cannot_identify_is_named_in_the_last_line(workspace: tuple[Path, dict[str, str]], tmp_path: Path) -> None:
+    """Regression: the edits left the disk at the next run, and the failure did not say where they were."""
+    repo, env = workspace
+    (repo / "added.md").write_text("edit\n")
+    hide = 'case " $* " in *" op log "*"attributes.contains("*) exit 0 ;; esac\nexec "$TOOL" "$@"'
+    done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("jj", hide, tmp_path / "hide", env))
+    assert done.returncode == 1, done.stderr
+    assert "The edits are in a local commit: find it with `jj log -r @-`" in done.stderr.splitlines()[-1]
+    assert run(["jj", "file", "show", "-r", "@-", "added.md"], repo, env).stdout == "edit\n"
+    assert main_files(repo, env) == {"base.md"}
+
+
 @contextmanager
 def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Iterator[str]:
     """Serve the bare repositories in `root` over HTTP. The server runs each request, and never answers a path that ends in `silent`."""
