@@ -497,16 +497,19 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     Ok(original.is_file() && copy.is_file() && same_bytes(&copy, &original)?)
 }
 
-/// Why `workspace` must stay: an uncommitted edit or an untracked file worth keeping. None when nothing must.
-fn keep_reason(workspace: &Path, root: &Path) -> Outcome<Option<String>> {
+/// Check the classified commit and preserve any new edits or untracked files.
+fn keep_reason(workspace: &Path, root: &Path, expected: &str) -> Outcome<Option<String>> {
     let working_copy = ["log", "--no-graph", "-r", "@", "-T", "commit_id"];
     let before = jj(workspace, &working_copy)?;
+    if before != expected {
+        return Ok(Some("the working-copy commit changed after classification".to_owned()));
+    }
     read_in(workspace, &["jj", "status"])?; // takes the workspace's files into its working-copy commit
     if String::from_utf8_lossy(&read_in(workspace, &[&["jj"], &working_copy[..]].concat())?).trim() != before {
         return Ok(Some("an uncommitted edit".to_owned())); // even one that moved `main` along with it
     }
     // the status already found every commit landed, @ included
-    let listing = read_in(workspace, &["jj", "--ignore-working-copy", "file", "list", "-T", r#"path ++ "\0""#])?;
+    let listing = read_in(workspace, &["jj", "--ignore-working-copy", "file", "list", "-r", expected, "-T", r#"path ++ "\0""#])?;
     let tracked = String::from_utf8_lossy(&listing).split_terminator('\0').map(PathBuf::from).collect();
     let mut found = Vec::new();
     untracked(workspace, workspace, &tracked, &mut found)?;
@@ -517,6 +520,9 @@ fn keep_reason(workspace: &Path, root: &Path) -> Outcome<Option<String>> {
         }
     }
     kept.sort();
+    if jj(workspace, &working_copy)? != expected {
+        return Ok(Some("the working-copy commit changed during the file check".to_owned()));
+    }
     let more = if kept.len() > 1 { format!(" and {} more", kept.len() - 1) } else { String::new() };
     Ok(kept.first().map(|path| format!("untracked {}{more}", path.display())))
 }
@@ -571,14 +577,15 @@ impl Pruner<'_> {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
             return Ok((status, Pruning::Kept));
         }
-        let mut reason = keep_reason(&workspace, self.root)?;
+        let expected = &history.commits[history.heads[&row.name]].id;
+        let mut reason = keep_reason(&workspace, self.root, expected)?;
         let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
         if reason.is_none() {
             reason = if self.owns_directory(&row.name, &workspace)? {
-                keep_reason(&workspace, self.root)?
+                keep_reason(&workspace, self.root, expected)?
             } else {
                 Some("the registered workspace changed directories".to_owned())
             };

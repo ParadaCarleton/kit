@@ -204,6 +204,34 @@ def test_a_prune_preserves_a_different_repository_at_the_conventional_path(repos
     assert (stale / "private.txt").read_text() == "work from a different repository\n"
 
 
+def test_a_prune_preserves_work_committed_after_classification(repository: Repository) -> None:
+    r = repository
+    workspace = r.workspace("done", work="old work")
+    r.pull_requests({"done": "CLOSED"})
+    jj_binary = shutil.which("jj")
+    assert jj_binary is not None
+    r.env.update({"REAL_JJ": jj_binary, "RACING_WORKSPACE": str(workspace)})
+    wrapper = r.tools / "jj"
+    wrapper.write_text(
+        '#!/bin/sh\nset -e\n'
+        'if [ "$PWD" = "$RACING_WORKSPACE" ] && [ ! -e new-work.txt ]; then\n'
+        '    case "$*" in\n'
+        '        "--ignore-working-copy log --no-graph -r @ -T commit_id")\n'
+        '            printf "new work\\n" > new-work.txt\n'
+        '            "$REAL_JJ" commit -m "new work" ;;\n'
+        '    esac\n'
+        'fi\n'
+        'exec "$REAL_JJ" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+
+    done = r.run("--prune")
+    assert done.returncode == 0, done.stderr
+    assert "working-copy commit changed after classification" in done.stderr
+    assert "done" in r.jj("workspace", "list")
+    assert (workspace / "new-work.txt").read_text() == "new work\n"
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 folder")
 def test_a_folder_it_cannot_read_stops_the_prune(repository: Repository) -> None:
     workspace = repository.workspace("done", work="work")
