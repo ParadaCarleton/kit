@@ -425,6 +425,8 @@ def test_a_refused_push_returns_the_edit_to_the_working_copy_and_a_rerun_lands_i
     merge = f'case " $* " in *" push "*) "$TOOL" -C {shlex.quote(str(clone))} push -q origin main ;; esac\nexec "$TOOL" "$@"'
     done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("git", merge, tmp_path / "merged", env))
     assert done.returncode == 1, done.stderr
+    assert "kit: `git push` exited 1" in done.stderr.splitlines()
+    assert "kit: `git merge-base` exited 1" not in done.stderr.splitlines()
     assert done.stderr.splitlines()[-1] == (
         "main-commit: FAILED with exit 1. The push of main failed. The edits are back in the working copy; rerun."
     )

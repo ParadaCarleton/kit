@@ -171,13 +171,14 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
     let revision = |name: &str| read(&["git", &git_directory, "rev-parse", name]);
     progress.unpushed = None;
     progress.hint = format!(" Could not verify whether main was pushed. Fetch github and check commit {target} before retrying.");
-    if git(&["push", "--quiet", "github", &format!("{target}:refs/heads/main")]).is_err() {
+    if let Err(push_failure) = git(&["push", "--quiet", "github", &format!("{target}:refs/heads/main")]) {
         // A connection can break after the remote took the push.
         git(&["fetch", "--quiet", "github", "+refs/heads/main:refs/remotes/github/main"])?;
         if let Err(failure) = git(&["merge-base", "--is-ancestor", target, "refs/remotes/github/main"]) {
             if failure.code == 1 {
                 progress.unpushed = Some(target.to_owned());
                 progress.hint = String::from(" The push of main failed.");
+                return Err(Failure { code: failure.code, ..push_failure });
             }
             return Err(failure);
         }
