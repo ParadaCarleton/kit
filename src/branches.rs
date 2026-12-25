@@ -609,6 +609,10 @@ impl Pruner<'_> {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
             return Ok((status, Pruning::Kept));
         }
+        if !row.describes(&workspace)? {
+            eprintln!("kept {}: its ledger row predates the workspace", row.name);
+            return Ok((status, Pruning::Kept));
+        }
         let expected = &history.commits[history.heads[&row.name]].id;
         let mut reason = keep_reason(&workspace, self.root, expected)?;
         let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -619,10 +623,12 @@ impl Pruner<'_> {
             reason = self.closed_reason(&status.commit);
         }
         if reason.is_none() {
-            reason = if self.owns_directory(&row.name, &workspace)? {
-                keep_reason(&workspace, self.root, expected)?
-            } else {
+            reason = if !self.owns_directory(&row.name, &workspace)? {
                 Some("the registered workspace changed directories".to_owned())
+            } else if !row.describes(&workspace)? {
+                Some("its ledger row predates the workspace".to_owned())
+            } else {
+                keep_reason(&workspace, self.root, expected)?
             };
         }
         if let Some(reason) = reason {

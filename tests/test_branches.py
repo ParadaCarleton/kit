@@ -310,6 +310,24 @@ def test_an_unlogged_workspace_name_can_contain_a_quote(repository: Repository) 
     assert repository.logged()[0][0] == name
 
 
+def test_a_prune_rechecks_the_workspace_creation_time_against_its_row(repository: Repository) -> None:
+    r = repository
+    workspace = r.workspace("done", work="old workspace")
+    r.pull_requests({"done": "CLOSED"})
+    r.env["RACING_POINTER"] = str(workspace / ".jj/repo")
+    gh = r.tools / "gh"
+    gh.write_text(gh.read_text().replace(
+        "#!/bin/sh\n",
+        '#!/bin/sh\nif [ "$2" = list ]; then touch -m -d 2100-01-01 "$RACING_POINTER" || exit; fi\n',
+        1,
+    ))
+
+    result = r.run("--prune")
+    assert result.returncode == 0, result.stderr
+    assert "kept done: its ledger row predates the workspace" in result.stderr
+    assert workspace.is_dir() and "done" in r.jj("workspace", "list")
+
+
 def test_a_landed_workspace_that_edits_mains_own_commit_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("in-place", work="work")
