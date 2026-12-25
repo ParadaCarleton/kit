@@ -3,7 +3,6 @@ import errno
 import fcntl
 import http.server
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -638,18 +637,27 @@ def test_it_lands_beside_a_command_that_ends_at_the_same_time(
     assert (repo / "added.md").read_text() == "edit\n"
 
 
-def test_a_commit_it_cannot_identify_is_named_in_the_last_line(workspace: tuple[Path, dict[str, str]], tmp_path: Path) -> None:
+def test_a_commit_it_cannot_identify_is_shown_by_the_command_in_the_last_line(
+    workspace: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
     """Regression: the edits left the disk at the next run, and the failure did not say where they were."""
     repo, env = workspace
     (repo / "added.md").write_text("edit\n")
-    hide = 'case " $* " in *" op log "*"attributes.contains("*) exit 0 ;; esac\nexec "$TOOL" "$@"'
-    done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("jj", hide, tmp_path / "hide", env))
+    others_run_beside_it = (
+        'if [ "$1" = commit ]; then\n'
+        '    echo racer > racer.py && "$TOOL" commit -m racer -- racer.py || exit\n'
+        '    "$TOOL" "$@" || exit\n'
+        '    exec "$TOOL" new main\n'
+        "fi\n"
+        'case " $* " in *" op log "*"attributes.contains("*) exit 0 ;; esac\n'
+        'exec "$TOOL" "$@"'
+    )
+    done = run([str(SCRIPT), "edit", "added.md"], repo, wrap("jj", others_run_beside_it, tmp_path / "race", env))
     assert done.returncode == 1, done.stderr
-    named = re.search(r"The edits are in the local commit of change (\w+): see `jj show \1`\.$", done.stderr.splitlines()[-1])
-    assert named is not None, done.stderr
-    assert run(["jj", "rebase", "-r", "@", "-d", "main"], repo, env).returncode == 0  # what the next run does first
     assert not (repo / "added.md").exists()
-    assert run(["jj", "file", "show", "-r", named[1], "added.md"], repo, env).stdout == "edit\n"
+    shown = run(["sh", "-c", done.stderr.splitlines()[-1].split("show it with: ")[1]], repo, env)
+    assert shown.returncode == 0, shown.stderr
+    assert "    edit\n" in shown.stdout and "added.md" in shown.stdout and "racer" not in shown.stdout
     assert main_files(repo, env) == {"base.md"}
 
 

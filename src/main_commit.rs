@@ -122,13 +122,14 @@ fn check_edits(files: &[Named]) -> Outcome {
 /// Commit the files and return the commit's id, read at the commit's own operation: other workspaces run jj at any time,
 /// so that operation need not be the newest one.
 fn commit_files(message: &str, files: &[Named], progress: &mut Progress) -> Outcome<String> {
-    let change = read(&["jj", "log", "-r", "@", "--no-graph", "-T", "change_id.short()"])?;
     let token = token("main-commit");
     let setting = format!("main-commit.token='{token}'");
     quiet(&with_filesets(&["jj", "commit", "-m", message, "--config", &setting], files))?;
-    // The next run, in any session, rebases this checkout onto main and takes the committed edits off the disk.
-    progress.hint = format!(" Nothing was pushed. The edits are in the local commit of change {change}: see `jj show {change}`.");
     let lookup = format!(r#"if({}, id ++ "\n")"#, carries(&token));
+    // The next run, in any session, rebases this checkout onto main and takes the committed edits off the disk.
+    progress.hint = format!(
+        " Nothing was pushed. The edits are in a local commit; show it with: jj --at-op $(jj --ignore-working-copy op log --no-graph -T '{lookup}' | head -n 1) show @-"
+    );
     let mut operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &lookup])?;
     if operations.is_empty() {
         // Search older operations if a delay pushed the commit out of the recent log.
