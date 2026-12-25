@@ -2,7 +2,7 @@
 use std::fmt;
 use std::process::{Command, Stdio};
 
-/// Why a command of this tool ends: its exit code, and the line for stderr unless a child already printed one.
+/// Why a command of this tool ends: its exit code, and the line for stderr. None: the tool already printed its own.
 #[derive(Debug)]
 pub struct Failure {
     pub code: u8,
@@ -34,6 +34,9 @@ pub fn shell_code(status: std::process::ExitStatus) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 
+/// The words of a failed command in its message; the later ones are long templates.
+const SHOWN_WORDS: usize = 6;
+
 fn command<S: AsRef<str>>(words: &[S]) -> Command {
     let mut command = Command::new(words[0].as_ref());
     command.args(words[1..].iter().map(AsRef::as_ref));
@@ -42,7 +45,13 @@ fn command<S: AsRef<str>>(words: &[S]) -> Command {
 
 fn finished<S: AsRef<str>>(words: &[S], result: std::io::Result<std::process::Output>) -> Outcome<std::process::Output> {
     let output = result.map_err(|error| fail(127, format!("{}: {error}", words[0].as_ref())))?;
-    if output.status.success() { Ok(output) } else { Err(Failure { code: shell_code(output.status), message: None }) }
+    if output.status.success() {
+        return Ok(output);
+    }
+    // The child's own error can be empty or lost in a filter, so name the command that ended the tool.
+    let code = shell_code(output.status);
+    let shown: Vec<&str> = words.iter().map(AsRef::as_ref).take(SHOWN_WORDS).collect();
+    Err(fail(code, format!("kit: `{}{}` exited {code}", shown.join(" "), if words.len() > SHOWN_WORDS { " …" } else { "" })))
 }
 
 /// Run `words` and return its stdout without the final newlines. Its stderr goes to ours.
@@ -79,4 +88,16 @@ pub fn limit_silent_http() -> Outcome {
         std::env::set_var("GIT_HTTP_LOW_SPEED_LIMIT", "1");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_command_is_named_with_its_exit_code() {
+        let failure = quiet(&["sh", "-c", "exit 3", "a", "b", "c", "long template"]).unwrap_err();
+        assert_eq!((failure.code, failure.message.as_deref()), (3, Some("kit: `sh -c exit 3 a b c …` exited 3")));
+        assert_eq!(read(&["false"]).unwrap_err().message.as_deref(), Some("kit: `false` exited 1"));
+    }
 }
