@@ -706,7 +706,8 @@ fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Ve
         }
         let recorded = match (latest.get(workspace.name.as_str()), &workspace.root) {
             (Some(row), Some(path)) => row.describes(path)?.unwrap_or(true),
-            _ => false,
+            (Some(_), None) => true,
+            (None, _) => false,
         };
         if !recorded {
             pending.push(workspace);

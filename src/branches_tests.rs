@@ -103,6 +103,15 @@ fn a_date_without_a_time_counts_as_the_end_of_its_day() {
 }
 
 #[test]
+fn an_existing_ledger_row_survives_an_unknown_workspace_root() {
+    let root = tempfile::TempDir::new().unwrap();
+    let row = Row::parse("legacy\t2026-01-01T12:00:00\towner\tbase\tpurpose").unwrap();
+    let workspace = Workspace { name: row.name.clone(), root: None, head: "head".into() };
+    let nonexistent = root.path().join("nonexistent");
+    assert!(unlogged(&nonexistent, vec![workspace], &[row]).unwrap().is_empty());
+}
+
+#[test]
 fn worktree_discovery_visits_a_linked_container_once() {
     let root = tempfile::TempDir::new().unwrap();
     let container = root.path().join(".worktrees");
