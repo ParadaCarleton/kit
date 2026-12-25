@@ -1,0 +1,355 @@
+//! Land one PR on main: check its review and Corset records, rebase, push, confirm MERGED, retarget stacked PRs.
+//!
+//! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
+//! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
+use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, show, token};
+use regex::Regex;
+use std::path::Path;
+
+const MERGED_POLLS: usize = 24;
+
+fn refuse(message: impl AsRef<str>) -> Failure {
+    fail(1, format!("land-pr: {}", message.as_ref()))
+}
+
+/// Whether some line of `text` matches `pattern`.
+fn has_line(text: &str, pattern: &str) -> bool {
+    Regex::new(&format!("(?m){pattern}")).expect("the pattern is a literal of this file").is_match(text)
+}
+
+fn log(revset: &str, template: &str) -> Outcome<String> {
+    read(&["jj", "log", "-r", revset, "--no-graph", "-T", template])
+}
+
+fn commit_at(operation: &str, revision: &str) -> Outcome<String> {
+    read(&["jj", "--at-op", operation, "log", "-r", revision, "--no-graph", "-T", "commit_id"])
+}
+
+/// One field of a PR, read through `gh`.
+fn field(pr: &str, name: &str, query: &str) -> Outcome<String> {
+    read(&["gh", "pr", "view", pr, "--json", name, "-q", query])
+}
+
+/// `owner/name` of a GitHub remote URL in lower case.
+fn github_name(url: &str) -> Option<String> {
+    let (authority, name) = if let Some((_, address)) = url.split_once("://") {
+        address.split_once('/')?
+    } else {
+        url.split_once(':')?
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let hostname = host.split_once(':').map_or(host, |(hostname, _)| hostname);
+    hostname.eq_ignore_ascii_case("github.com").then(|| name.strip_suffix(".git").unwrap_or(name).to_lowercase())
+}
+
+/// The one Git remote that names the PR's GitHub repository; a repository can also carry mirror remotes.
+fn github_remote() -> Outcome<String> {
+    let repository = read(&["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])?.to_lowercase();
+    let listing = read(&["jj", "git", "remote", "list"])?;
+    let words: Vec<&str> = listing.split_whitespace().collect();
+    let remotes: Vec<&str> = words.as_chunks().0.iter().filter(|[_, url]| github_name(url).as_deref() == Some(repository.as_str())).map(|[name, _]| *name).collect();
+    match remotes[..] {
+        [remote] => Ok(remote.to_owned()),
+        _ => Err(refuse(format!("{} git remotes name github.com/{repository} ({}); land-pr needs exactly one", remotes.len(), remotes.join(" ")))),
+    }
+}
+
+/// Whether a Julia channel names an explicit version at or above 1.14, whose changes land without a Corset record.
+pub fn waives_corset(channel: &str) -> bool {
+    let parts: Option<Vec<u32>> =
+        channel.split('.').map(|part| part.bytes().all(|byte| byte.is_ascii_digit()).then(|| part.parse().ok()).flatten()).collect();
+    match parts.as_deref() {
+        Some([1, minor] | [1, minor, _]) => *minor >= 14,
+        Some([major] | [major, _] | [major, _, _]) => *major >= 2,
+        _ => false,
+    }
+}
+
+/// The `julia` channel of main's `warmd.toml`; empty when the file names none.
+fn julia_channel(base: &str) -> Outcome<String> {
+    let text = read(&["jj", "file", "show", "-r", base, "warmd.toml"])?;
+    let settings: toml::Table = text.parse().map_err(|error| refuse(format!("warmd.toml on main: {error}")))?;
+    match settings.get("julia") {
+        None => Ok(String::new()),
+        Some(toml::Value::String(channel)) => Ok(channel.clone()),
+        Some(_) => Err(refuse("warmd.toml julia must be a channel string")),
+    }
+}
+
+/// The rebase of this run, told apart from another session's operation by its recorded arguments.
+struct Rebase {
+    before: String,
+    token: String,
+}
+
+/// How far back to look for an operation that ended moments ago: a scan of all 111,184 operations took 15 s.
+const RECENT_OPERATIONS: &str = "1000";
+
+/// The operation holding the bookmark and the commit selected for publication.
+struct Landing {
+    operation: String,
+    commit: String,
+}
+
+impl Rebase {
+    /// Rebase the branch of `revision` onto main.
+    fn run(revision: &str, base: &str) -> Outcome<Self> {
+        let rebase = Self { before: read(&["jj", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?, token: token("land-pr") };
+        show(&["jj", "rebase", "-b", revision, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
+        Ok(rebase)
+    }
+
+    /// Find the bookmark in this rebase's operation and check its original target.
+    fn landing(&self, bookmark: &str, checked: &str) -> Outcome<Landing> {
+        let lookup = format!(
+            r#"if(!snapshot && attributes.contains("{}"), id ++ " " ++ parents.map(|p| p.id()).join(" ") ++ "\n")"#,
+            self.token
+        );
+        let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", RECENT_OPERATIONS, "-T", &lookup])?;
+        let ids: Vec<&str> = operations.split_whitespace().collect();
+        let [operation, parent] = ids.as_slice() else {
+            return Err(refuse("could not identify this rebase and its parent; inspect the operation log before retrying"));
+        };
+        if commit_at(parent, bookmark)? != checked {
+            return Err(refuse(format!("bookmark {bookmark} moved before the rebase; nothing pushed")));
+        }
+        Ok(Landing { operation: (*operation).to_owned(), commit: commit_at(operation, bookmark)? })
+    }
+
+    /// Undo the rebase and return the failure `reason`. A no-op rebase can leave another session's operation newest.
+    fn abort(&self, reason: &str) -> Failure {
+        let template = format!(
+            r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ if(!snapshot && attributes.contains("{}"), "owned", "other")"#,
+            self.token
+        );
+        let newest = match read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", &template]) {
+            Ok(newest) => newest,
+            Err(failure) => return failure,
+        };
+        let mut words = newest.split_whitespace();
+        let (operation, parent, owner) = (words.next().unwrap_or(""), words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let mut recovery = "No local rebase to revert.";
+        if operation != self.before {
+            if parent != self.before || owner != "owned" {
+                return refuse(format!("{reason}, and another jj operation ran beside the rebase; inspect the operation log before reverting by hand"));
+            }
+            if let Err(failure) = quiet(&["jj", "op", "revert", operation]) {
+                return failure;
+            }
+            recovery = "Local rebase reverted.";
+        }
+        refuse(format!("{reason}. {recovery} Stopped before pushing main."))
+    }
+}
+
+/// A PR lands only with a review record, and a change to the `src` or `ext` of a nested package on an older Julia only with a Corset record.
+fn check_records(pr: &str, headers: &str, revision: &str, base: &str) -> Outcome {
+    let paths = read(&[
+        "jj", "diff", "--from", &format!("fork_point({base} | {revision})"), "--to", revision,
+        "-T", r#"source.path() ++ "\n" ++ target.path() ++ "\n""#,
+    ])?;
+    if has_line(&paths, "^[^/]+/(src|ext)/") && !waives_corset(&julia_channel(base)?) && !has_line(headers, r"^Corset:[ \t]*\S") {
+        return Err(refuse(format!("PR {pr} changes a package's src or ext and has no comment starting `Corset:` that names its check; nothing changed")));
+    }
+    Ok(())
+}
+
+/// The working copy after the landing. One with edits or a `KEEP:` label (main-docs, which `branches --prune` skips) moves
+/// onto main and keeps both. Any other gets an empty child of main, which reads `landed` and prunes; a rebase would rewrite
+/// its children. Leave the working copy on its unlanded stack. Keep unlanded bookmarked commits and parents in place too.
+fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
+    let protected_revisions = "(main..@-) | ((@ & (bookmarks() | remote_bookmarks() | parents(children(@)))) ~ ::main)";
+    let head = log("@", "commit_id")?;
+    if !read(&["jj", "log", "-r", protected_revisions, "--limit", "1", "--no-graph", "-T", "change_id"])?.is_empty() {
+        println!("land-pr: left the working copy where it is. It holds unlanded work.");
+        return Ok(true);
+    }
+    let edits = log("@ ~ ::main ~ empty()", "change_id")?;
+    let label = log("@ ~ ::main", "description.first_line()")?;
+    // Test the workspace and its anchors in the operation that would move it.
+    let destination = format!("exactly(main | ({protected_revisions}) | (@ ~ {head} ~ ::main), 1)");
+    let moved = if !edits.is_empty() || label.starts_with("KEEP:") {
+        quiet(&["jj", "rebase", "-r", "@", "-d", &destination])
+    } else {
+        quiet(&["jj", "new", &destination])
+    };
+    if moved.is_err() {
+        eprintln!("land-pr: PR {pr} landed at {landed}. Could not move the working copy.");
+    }
+    Ok(moved.is_ok())
+}
+
+/// Land `pr`. Main takes the commit its local bookmark names now, or the one the rebase rewrites directly from it. With
+/// `expected_head`, that commit, the PR and the remote branch must all be the validated head.
+#[allow(clippy::too_many_lines)] // one sequence of steps, read in order
+pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
+    limit_silent_http()?;
+    // The default workspace holds the user's uncommitted edits, and the last step below would rebase them.
+    let workspace = read(&["jj", "workspace", "root"])?;
+    if Path::new(&workspace).join(".jj/repo").is_dir() && !log("@ ~ empty()", "change_id")?.is_empty() {
+        return Err(refuse("the default workspace holds edits; run land-pr from another workspace"));
+    }
+    let remote = github_remote()?;
+    let remote = remote.as_str();
+    let base = field(pr, "baseRefName", ".baseRefName")?;
+    if base != "main" {
+        return Err(refuse(format!("PR {pr} targets {base}; land {base} first")));
+    }
+    match field(pr, "isCrossRepository", ".isCrossRepository")?.as_str() {
+        "false" => {}
+        "true" => return Err(refuse(format!("PR {pr} comes from a fork; land-pr requires a branch in the base repository"))),
+        _ => return Err(refuse(format!("could not determine the source repository for PR {pr}"))),
+    }
+    let bookmark = field(pr, "headRefName", ".headRefName")?;
+    let bookmark = bookmark.as_str();
+    let headers = field(pr, "comments", r#".comments[].body | split("\n")[0]"#)?;
+    if !has_line(&headers, r"^Review:[ \t]*\S") {
+        return Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")));
+    }
+    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    let checked_operation = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?;
+    let base = commit_at(&checked_operation, &format!("main & main@{remote}"))?;
+    if base.is_empty() {
+        return Err(refuse(format!("local main differs from main on {remote}; reconcile them before landing PR {pr}")));
+    }
+    // Every later step names these commits, so a bookmark that another session moves cannot change what lands.
+    let checked = commit_at(&checked_operation, bookmark)?;
+    let remote_bookmark = format!("{bookmark}@{remote}");
+    let published = commit_at(&checked_operation, &remote_bookmark)?;
+    if let Some(expected) = expected_head
+        && [&field(pr, "headRefOid", ".headRefOid")?, &checked, &published].iter().any(|head| *head != expected)
+    {
+        return Err(refuse(format!("PR {pr} or its bookmark moved after validation; expected head {expected}; nothing changed")));
+    }
+    let on_main = !log(&format!("{checked} & {base}::"), "commit_id")?.is_empty();
+    let revision = checked.as_str();
+    check_records(pr, &headers, revision, &base)?;
+    if field(pr, "mergeable", ".mergeable")? == "CONFLICTING" {
+        return Err(refuse(format!("GitHub reports PR {pr} conflicts with main; nothing changed")));
+    }
+
+    let rebase = Rebase::run(revision, &base)?;
+    let candidate = if on_main {
+        Landing { operation: checked_operation, commit: checked.clone() }
+    } else {
+        rebase.landing(bookmark, revision)?
+    };
+    let landing = candidate.commit.as_str();
+    if !on_main {
+        let rewrites = read(&["jj", "--at-op", &candidate.operation, "evolog", "-r", landing, "--no-graph", "-T", r#"commit.commit_id() ++ "\n""#])?;
+        if rewrites.lines().filter(|line| !line.is_empty()).nth(1) != Some(revision) {
+            return Err(refuse(format!("bookmark {bookmark} moved beside the rebase; nothing pushed")));
+        }
+    }
+    let conflicted = log(&format!("{base}..{landing}"), r#"if(conflict, commit_id.short(8) ++ " ")"#)?;
+    if !conflicted.is_empty() {
+        return Err(rebase.abort(&format!("conflicts in {conflicted}")));
+    }
+    if commit_at(&candidate.operation, &remote_bookmark)? != published {
+        return Err(refuse(format!("remote bookmark {remote_bookmark} changed beside the rebase; nothing pushed")));
+    }
+    // Apply jj's publication checks to the same bookmark snapshot as the Git push.
+    if quiet(&["jj", "--at-op", &candidate.operation, "--quiet", "git", "push", "--dry-run", "--remote", remote, "-b", &format!("exact:{bookmark}")]).is_err() {
+        return Err(rebase.abort(&format!("jj refused to publish {bookmark}")));
+    }
+    let git_directory = format!("--git-dir={}", read(&["jj", "git", "root"])?);
+    let branch = format!("refs/heads/{bookmark}");
+    // The lease refuses a PR branch that moved since the fetch.
+    let lease = format!("--force-with-lease={branch}:{published}");
+    if show(&["git", &git_directory, "push", &lease, remote, &format!("{landing}:{branch}")]).is_err() {
+        // Read the remote without changing the jj operation log that `Rebase::abort` checks.
+        let advertised = read(&["git", &git_directory, "ls-remote", "--refs", remote, &branch])
+            .map_err(|_| refuse(format!("could not verify the push of {bookmark}. The local rebase remains. Check the remote branch before retrying")))?;
+        if advertised != format!("{landing}\t{branch}") {
+            return Err(rebase.abort(&format!("the push of {bookmark} failed. Verify the remote branch before retrying")));
+        }
+    }
+    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    push_main(&git_directory, remote, landing)?;
+    wait_merged(pr)?;
+
+    // GitHub closes a PR whose base branch is deleted, so stacked PRs move to main first.
+    let mut stacked_heads = Vec::new();
+    let stacked_prs = read(&[
+        "gh", "api", "--method", "GET", "--paginate", "repos/{owner}/{repo}/pulls",
+        "-f", &format!("base={bookmark}"), "-f", "state=open", "-q", ".[].number",
+    ])?;
+    for stacked in stacked_prs.split_whitespace() {
+        quiet(&["gh", "pr", "edit", stacked, "--base", "main"])?;
+        println!("retargeted PR {stacked} to main");
+        stacked_heads.push(field(stacked, "headRefName", ".headRefName")?);
+    }
+    // The lease deletes only a branch still at the landed commit; the fetch then drops an unmoved local bookmark.
+    let deletion = show(&["git", &git_directory, "push", &format!("--force-with-lease={branch}:{landing}"), remote, &format!(":{branch}")]);
+    if deletion.is_err() {
+        eprintln!("land-pr: could not confirm deletion of branch {bookmark} on {remote}");
+    }
+    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    let landed: String = landing.chars().take(8).collect();
+    // Publish the rebased stacked heads before any local working-copy cleanup.
+    let failed: Vec<&str> =
+        stacked_heads.iter().map(String::as_str).filter(|head| show(&["jj", "git", "push", "--remote", remote, "-b", head]).is_err()).collect();
+    let moved = move_working_copy(pr, &landed)?;
+    println!("landed PR {pr} at {landed}");
+    if !failed.is_empty() {
+        return Err(refuse(format!("push failed for stacked heads {}; push them by hand", failed.join(" "))));
+    }
+    if expected_head.is_none() {
+        deletion?;
+    }
+    if moved { Ok(()) } else { Err(Failure { code: 1, message: None }) }
+}
+
+/// Push `landing` as main with Git and no force: the server refuses to drop a commit that reached main after the rebase.
+/// jj's push replaces it.
+fn push_main(git_directory: &str, remote: &str, landing: &str) -> Outcome {
+    let pushed = show(&["git", git_directory, "push", remote, &format!("{landing}:refs/heads/main")]);
+    // The fetch moves the local main bookmark to the pushed commit.
+    quiet(&["jj", "git", "fetch", "--remote", remote])
+        .map_err(|_| refuse(format!("could not verify main on {remote} after pushing {landing}. Check main before retrying")))?;
+    if pushed.is_err() {
+        let published = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{landing} & ::(main@{remote})"), "--no-graph", "-T", "commit_id"])?;
+        if published != landing {
+            return Err(refuse(format!("{landing} is missing from main on {remote}. Check the PR head before you rerun land-pr")));
+        }
+    }
+    Ok(())
+}
+
+/// Wait until GitHub marks the pushed PR merged, which takes up to a minute (PR 306 took 50 s).
+fn wait_merged(pr: &str) -> Outcome {
+    let mut state = String::new();
+    for _ in 0..MERGED_POLLS {
+        state = field(pr, "state", ".state")?;
+        if state == "MERGED" {
+            return Ok(());
+        }
+        quiet(&["sleep", "5"])?;
+    }
+    Err(refuse(format!("PR {pr} is {state} 2 min after the push; the bookmark stays")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_julia_channel_waives_corset_from_1_14() {
+        for channel in ["1.14", "1.14.0", "1.20", "2", "2.0", "10.1.3"] {
+            assert!(waives_corset(channel), "{channel}");
+        }
+        for channel in ["", "1", "1.13", "1.13.9", "release", "nightly", "1.14.0-rc1", "1.14.", "1.14~x64", "+2"] {
+            assert!(!waives_corset(channel), "{channel}");
+        }
+    }
+
+    #[test]
+    fn a_github_remote_is_named_by_ssh_and_https_urls() {
+        for url in ["git@github.com:Owner/Name.git", "https://github.com/owner/name", "ssh://git@GitHub.com:22/owner/name.git"] {
+            assert_eq!(github_name(url).as_deref(), Some("owner/name"));
+        }
+        for url in ["ssh://box/home/name.git", "https://mirror-github.com/owner/name.git", "ssh://box/github.com/owner/name.git", "owner/name"] {
+            assert_eq!(github_name(url), None);
+        }
+    }
+}

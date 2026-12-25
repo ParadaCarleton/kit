@@ -1,0 +1,7 @@
+
+Fix the findings yourself in your fix workspace {fix_workspace}: its @ is a new commit on top of the change.
+- Fix each finding whose fix is clear: edit the files there, then run `jj commit -m 'review({slice}): FINDING'`. Make one
+  commit per finding, so the author can revert each alone. Update or add the test that would have caught it.
+- Leave a finding unfixed when its fix needs a design choice the author owns, or a run you cannot start. Say why.
+- Edit nothing outside the fix workspace. Rewrite no commit you did not make; never squash into, rebase or abandon the change.
+- In the report, give each finding its fix commit id, or `unfixed` with the reason.

@@ -1,0 +1,28 @@
+[package]
+name = "kit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+jiff = "1.1.1"
+memchr = "2.8.4"
+rayon = "1.12.0"
+regex = "1.13.2"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+serde = "1.0.230"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+toml = "1.2.3"
+
+[lints.rust]
+unused = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+case_sensitive_file_extension_comparisons = "allow" # names on this system are case-sensitive
+
+[profile.release]
+lto = "thin"
+strip = true

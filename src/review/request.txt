@@ -1,0 +1,12 @@
+Review the change in {diff} (revset `{revset}`, workspace {workspace}). Read the changed files in that workspace, not only the diff.
+Be adversarial: assume the change is wrong until the code shows otherwise. Run read-only commands to check claims.
+Start no Julia, test, build or benchmark process: boxrun owns every CPU. Name the run you need in a finding instead. Report:
+- bug or risk: wrong results, silent failures, untested paths, broken invariants. Give the failure scenario (inputs, then the
+  wrong outcome); drop a bug or risk you cannot tie to one.
+- rule: each breach of ~/.claude/CLAUDE.md or the repository's CLAUDE.md the change adds or touches, such as a concrete
+  argument type (`::Vector{Int}`, `::Float64`, `AbstractFloat`), a hard-coded element type, a class where a function fits, or a
+  swallowed error. Cite the rule; no failure scenario needed.
+- design: duplicated logic, a responsibility in the wrong module, a needless layer or option, allocation or runtime dispatch on a
+  hot path, an interface that makes the wrong call easy. Say what to merge, move or delete.
+Rule and design findings block the merge like bugs. Report each as `path:line`, severity (bug, risk, rule, design or nit),
+the scenario or cited rule, and the fix. If nothing survives, reply exactly NO FINDINGS.{fixes}

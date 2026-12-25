@@ -1,0 +1,9 @@
+# kit
+
+The workflow tools of one laptop in one Rust binary. `kit --help` lists them; `kit TOOL --help` explains one.
+A link named after a tool runs that tool, so callers keep the old names.
+
+- Build and install: `cargo build --release && target/release/kit install`.
+- Test: `cargo test`, then `mkdir -p target/links`, link each tool's name in it to `../release/kit`, and run
+  `uv run --no-project --with pytest --with pytest-xdist python -m pytest -n 6 tests`.
+- `TOOLS=DIR` runs `tests/test_cli.py` against other builds of `wait-until` and `review`.

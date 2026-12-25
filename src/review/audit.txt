@@ -1,0 +1,6 @@
+Audit this slice's whole current code in workspace {workspace}, not a diff: read every owned file. Judge its architecture as
+the senior engineer who will maintain it: module boundaries, duplicated logic across files, needless layers and options, data
+flow, hot-path allocation and runtime dispatch, and every breach of ~/.claude/CLAUDE.md and the repository's CLAUDE.md. Rank
+findings by cost to the project. Report each as `path:line`, severity (bug, risk, rule, design or nit), the evidence or cited
+rule, and the fix (what to merge, move, delete or rewrite). Say plainly if a module needs a redesign. Start no Julia, test,
+build or benchmark process: boxrun owns every CPU. If nothing survives, reply exactly NO FINDINGS.

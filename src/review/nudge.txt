@@ -1,0 +1,2 @@
+Your last turn ended without a verdict on {diff}. Finish the review now and state it in this reply:
+the findings in the requested format, or exactly NO FINDINGS.

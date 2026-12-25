@@ -1,0 +1,225 @@
+//! Commit the named Markdown files of this workspace (board, plan, memory) straight onto main and push them.
+//!
+//! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
+//! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
+//! have moved main under it.
+use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, token};
+use rustix::fs::{FlockOperation, fcntl_lock};
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const LOCK_SECONDS: u64 = 300;
+const USAGE: &str = "usage: main-commit MESSAGE PATH...";
+
+/// What the last line of a failed run must say.
+#[derive(Default)]
+struct Progress {
+    hint: String,
+    /// The local commit that holds the edits while main lacks it.
+    unpushed: Option<String>,
+}
+
+pub fn main(message: &str, files: &[String]) -> Outcome {
+    if files.is_empty() {
+        return Err(fail(64, USAGE));
+    }
+    limit_silent_http()?;
+    let code: Vec<&str> = files.iter().map(String::as_str).filter(|file| !file.ends_with(".md")).collect();
+    if !code.is_empty() {
+        return Err(fail(1, format!("main-commit: {} must land through a PR; nothing pushed", code.join(" "))));
+    }
+    let lock_path = read(&["jj", "--ignore-working-copy", "git", "root"])
+        .map(|directory| format!("{directory}/main-commit.lock"))
+        .map_err(|failure| report(&failure, Progress::default()))?;
+    let _lock = lock_repository(&lock_path).map_err(|failure| {
+        report(&failure, Progress { hint: format!(" Could not acquire the repository lock at {lock_path}."), unpushed: None })
+    })?;
+    let mut progress = Progress::default();
+    commit(message, files, &mut progress).map_err(|failure| report(&failure, progress))
+}
+
+/// End a failed transaction with one line that holds its exit status. A caller may keep only the last line.
+fn report(failure: &Failure, mut progress: Progress) -> Failure {
+    if let Some(message) = &failure.message {
+        eprintln!("{message}");
+    }
+    // A later run rebases this checkout onto main, which would take a stranded commit's edits off the disk.
+    // Return the edits only while the commit is this checkout's own parent and nobody else holds or builds on it.
+    if let Some(commit) = &progress.unpushed {
+        let source = format!(
+            "exactly({commit} & @- ~ ::(bookmarks() | remote_bookmarks() | tags() | (working_copies() ~ @)) ~ parents(children({commit}) ~ @), 1)"
+        );
+        let returned = quiet(&["jj", "squash", "--from", &source, "--into", "@", "--use-destination-message"]).is_ok();
+        let place = if returned { "back in the working copy; rerun".to_owned() } else { format!("in commit {commit}") };
+        progress.hint = format!("{} The edits are {place}.", progress.hint);
+    }
+    fail(failure.code, format!("main-commit: FAILED with exit {}.{}", failure.code, progress.hint))
+}
+
+/// Hold the repository: two runs in one workspace interleave their jj steps and lose a commit. The lock ends with the process.
+fn lock_repository(path: &str) -> Outcome<File> {
+    let lock = OpenOptions::new().append(true).create(true).open(path)?;
+    let seconds = std::env::var("MAIN_COMMIT_LOCK_SECONDS").ok().and_then(|text| text.parse().ok()).unwrap_or(LOCK_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+        if Instant::now() >= deadline {
+            return Err(Failure { code: 2, message: None });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(lock)
+}
+
+/// A named file with the jj fileset that matches exactly it.
+struct Named<'a> {
+    path: &'a str,
+    fileset: String,
+}
+
+fn with_filesets<'a>(words: &[&'a str], files: &'a [Named<'a>]) -> Vec<&'a str> {
+    words.iter().copied().chain(["--"]).chain(files.iter().map(|file| file.fileset.as_str())).collect()
+}
+
+/// Bring back the named files' edits from a divergent copy of this checkout's commit. When a jj command in another
+/// workspace rewrites the commit, the next command here moves the edits on disk to such a copy and restores the files.
+fn recover_edits(files: &[Named], progress: &mut Progress) -> Outcome {
+    let change = read(&["jj", "log", "-r", "@", "--no-graph", "-T", "change_id"])?;
+    let copies = read(&["jj", "log", "-r", &format!("change_id({change}) ~ @"), "--no-graph", "-T", r#"commit_id ++ "\n""#])?;
+    let mut recovery: Option<&str> = None;
+    for copy in copies.lines().filter(|line| !line.is_empty()) {
+        if read(&with_filesets(&["jj", "diff", "--name-only", "-r", copy], files))?.is_empty() {
+            continue;
+        }
+        if let Some(first) = recovery {
+            return Err(fail(1, format!("main-commit: both {first} and {copy} contain edits to the requested paths. Choose which edits to recover.")));
+        }
+        recovery = Some(copy);
+    }
+    let Some(copy) = recovery else { return Ok(()) };
+    eprintln!("main-commit: recovering edits from {copy}, a divergent copy of this checkout's commit");
+    let source = format!("exactly({copy} & heads(all()) ~ (bookmarks() | remote_bookmarks() | tags() | working_copies()), 1)");
+    quiet(&with_filesets(&["jj", "squash", "--from", &source, "--into", "@", "--use-destination-message"], files)).map_err(|_| {
+        progress.hint = format!(" Could not recover edits from {copy}. Inspect that commit before retrying.");
+        Failure { code: 1, message: None }
+    })
+}
+
+/// Refuse a file that is empty on disk, or a named path without a change.
+fn check_edits(files: &[Named]) -> Outcome {
+    for file in files {
+        let empty = Path::new(file.path).symlink_metadata().is_ok_and(|data| data.is_file() && data.len() == 0);
+        if empty {
+            return Err(fail(1, format!("main-commit: {} is empty; delete it or restore it; nothing pushed", file.path)));
+        }
+        if read(&["jj", "diff", "--name-only", "-r", "@", "--", &file.fileset])?.is_empty() {
+            return Err(fail(1, format!("main-commit: {} has no change; nothing pushed", file.path)));
+        }
+    }
+    Ok(())
+}
+
+/// Commit the files and return the commit's id, read at the commit's own operation: other workspaces run jj at any time,
+/// so that operation need not be the newest one.
+fn commit_files(message: &str, files: &[Named]) -> Outcome<String> {
+    let token = token("main-commit");
+    let setting = format!("main-commit.token='{token}'");
+    quiet(&with_filesets(&["jj", "commit", "-m", message, "--config", &setting], files))?;
+    let lookup = format!(r#"if(!snapshot && attributes.contains("{token}"), id ++ "\n")"#);
+    let mut operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &lookup])?;
+    if operations.is_empty() {
+        // Search older operations if a delay pushed the commit out of the recent log.
+        operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-T", &lookup])?;
+    }
+    let found: Vec<&str> = operations.lines().filter(|line| !line.is_empty()).collect();
+    let [operation] = found[..] else {
+        return Err(fail(1, format!("main-commit: found {} operations for the commit. Inspect the operation log before retrying.", found.len())));
+    };
+    read(&["jj", "--at-op", operation, "log", "-r", "exactly(@-, 1)", "--no-graph", "-T", "commit_id"])
+}
+
+/// Refuse a commit that jj changed between the checks on disk and the commit: a moved parent, a conflict or an emptied file.
+fn check_commit(target: &str, base: &str, files: &[Named]) -> Outcome {
+    let parent = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("exactly(parents({target}), 1)"), "--no-graph", "-T", "commit_id"])?;
+    if parent != base {
+        return Err(fail(1, format!("main-commit: {target} is not a direct child of fetched main {base}. Nothing pushed.")));
+    }
+    if !read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{target} & conflicts()"), "--no-graph", "-T", "commit_id"])?.is_empty() {
+        return Err(fail(1, format!("main-commit: commit {target} has conflicts. Resolve them, then rerun. Nothing pushed.")));
+    }
+    // A workspace on main reads `landed` once a merged PR head is its newest commit; the label keeps `branches --prune` off it.
+    quiet(&["jj", "describe", "-m", "KEEP: main-commit workspace"])?;
+    for file in files {
+        let kind_template = "if(target.normal_value(), target.file_type())";
+        let kind = read(&["jj", "--ignore-working-copy", "diff", "-r", target, "-T", kind_template, "--", &file.fileset])?;
+        if kind != "file" {
+            continue;
+        }
+        let shown = std::process::Command::new("jj")
+            .args(["--ignore-working-copy", "file", "show", "-r", target, "-T", r#""""#, "--", &file.fileset])
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        if !shown.status.success() {
+            return Err(Failure { code: crate::process::shell_code(shown.status), message: None });
+        }
+        if shown.stdout.is_empty() {
+            return Err(fail(1, format!("main-commit: {} is empty in local commit {target}. Nothing pushed.", file.path)));
+        }
+    }
+    Ok(())
+}
+
+/// Push `target` as main. Git's refs move first and jj imports them, so jj's `main` never leads Git's: a push by jj left
+/// Git's `github/main` behind for seconds, and a jj command in another workspace then moved main back to it.
+fn push(target: &str, progress: &mut Progress) -> Outcome {
+    let git_directory = format!("--git-dir={}", read(&["jj", "--ignore-working-copy", "git", "root"])?);
+    let git = |words: &[&str]| quiet(&[&["git", git_directory.as_str()], words].concat());
+    let revision = |name: &str| read(&["git", &git_directory, "rev-parse", name]);
+    progress.unpushed = None;
+    progress.hint = format!(" Could not verify whether main was pushed. Fetch github and check commit {target} before retrying.");
+    if git(&["push", "--quiet", "github", &format!("{target}:refs/heads/main")]).is_err() {
+        // A connection can break after the remote took the push.
+        git(&["fetch", "--quiet", "github", "+refs/heads/main:refs/remotes/github/main"])?;
+        if let Err(failure) = git(&["merge-base", "--is-ancestor", target, "refs/remotes/github/main"]) {
+            if failure.code == 1 {
+                progress.unpushed = Some(target.to_owned());
+                progress.hint = String::from(" The push of main failed.");
+            }
+            return Err(failure);
+        }
+    }
+    progress.hint = String::from(" main is pushed.");
+    let landed = revision("refs/remotes/github/main")?;
+    let local_main = revision("refs/heads/main")?;
+    if git(&["merge-base", "--is-ancestor", &local_main, &landed]).is_err() {
+        progress.hint += " Local main holds a commit that GitHub lacks.";
+        return Err(Failure { code: 1, message: None });
+    }
+    // Git refuses the update if another workspace moved local main after the check.
+    if git(&["update-ref", "refs/heads/main", &landed, &local_main]).is_err() {
+        progress.hint += " Another command moved local main during the run.";
+        return Err(Failure { code: 1, message: None });
+    }
+    quiet(&["jj", "--ignore-working-copy", "git", "import"])
+}
+
+fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
+    quiet(&["jj", "git", "fetch", "--remote", "github"])?;
+    let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
+    let files: Vec<Named> = paths
+        .iter()
+        .map(|path| Named { path, fileset: format!(r#"file:"{}""#, path.replace('\\', r"\\").replace('"', r#"\""#)) })
+        .collect();
+    recover_edits(&files, progress)?;
+    quiet(&["jj", "rebase", "-r", "@", "-d", &base])?;
+    // Another session may have edited the same lines on main; jj then commits conflict markers without complaint.
+    if !read(&["jj", "log", "-r", "@", "--no-graph", "-T", r#"if(conflict, "conflict")"#])?.is_empty() {
+        let conflicted = read(&["jj", "resolve", "--list"])?.replace('\n', " ");
+        return Err(fail(1, format!("main-commit: rebasing onto main left a conflict in {conflicted}; resolve it, then rerun; nothing pushed")));
+    }
+    check_edits(&files)?;
+    let target = commit_files(message, &files)?;
+    progress.unpushed = Some(target.clone());
+    check_commit(&target, &base, &files)?;
+    push(&target, progress)
+}
