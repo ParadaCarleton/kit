@@ -313,9 +313,11 @@ def test_two_runs_in_one_workspace_both_land(workspace: tuple[Path, dict[str, st
 def test_a_failed_step_ends_with_a_line_that_says_so(workspace: tuple[Path, dict[str, str]], tmp_path: Path) -> None:
     repo, env = workspace
     (repo / "base.md").write_text("edited\n")
-    done = run([str(SCRIPT), "edit", "base.md"], repo, wrap("jj", 'if [ "$1" = commit ]; then exit 3; fi\nexec "$TOOL" "$@"', tmp_path / "failing", env))
+    message = "draft commit subject\nprivate draft body"
+    done = run([str(SCRIPT), message, "base.md"], repo, wrap("jj", 'if [ "$1" = commit ]; then exit 3; fi\nexec "$TOOL" "$@"', tmp_path / "failing", env))
     assert done.returncode == 3, done.stderr
-    assert done.stderr.splitlines()[-1] == "main-commit: FAILED with exit 3."
+    assert done.stderr.splitlines()[-2:] == ["kit: `jj commit` exited 3", "main-commit: FAILED with exit 3."]
+    assert all(part not in done.stderr for part in message.splitlines())
 
 
 def test_lock_timeout_names_the_lock_in_the_last_line(workspace: tuple[Path, dict[str, str]]) -> None:

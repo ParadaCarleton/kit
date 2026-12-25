@@ -2,7 +2,7 @@
 use std::fmt;
 use std::process::{Command, Stdio};
 
-/// Why a command of this tool ends: its exit code, and the line for stderr. None: the tool already printed its own.
+/// A tool failure carries its exit code and optional diagnostic.
 #[derive(Debug)]
 pub struct Failure {
     pub code: u8,
@@ -34,24 +34,41 @@ pub fn shell_code(status: std::process::ExitStatus) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 
-/// The words of a failed command in its message; the later ones are long templates.
-const SHOWN_WORDS: usize = 6;
-
 fn command<S: AsRef<str>>(words: &[S]) -> Command {
     let mut command = Command::new(words[0].as_ref());
     command.args(words[1..].iter().map(AsRef::as_ref));
     command
 }
 
+/// Name the executable and known subcommands. Keep argument values out of diagnostics.
+fn command_name<S: AsRef<str>>(words: &[S]) -> String {
+    let program = words[0].as_ref();
+    let mut args = words[1..].iter().map(AsRef::as_ref);
+    let verb = loop {
+        match (program, args.next()) {
+            ("jj", Some("--at-op")) => { let _ = args.next(); }
+            ("jj", Some("--ignore-working-copy" | "--quiet")) => {}
+            ("git", Some(option)) if option.starts_with("--git-dir=") => {}
+            (_, verb) => break verb,
+        }
+    };
+    match (program, verb, args.next()) {
+        ("jj", Some(group @ ("file" | "git" | "op" | "workspace")), Some(action @ ("fetch" | "import" | "list" | "log" | "push" | "remote" | "revert" | "root" | "show")))
+        | ("gh", Some(group @ ("pr" | "repo")), Some(action @ ("edit" | "view"))) => format!("{program} {group} {action}"),
+        ("jj", Some(action @ ("commit" | "describe" | "diff" | "evolog" | "log" | "new" | "rebase" | "resolve" | "squash")), _)
+        | ("git", Some(action @ ("fetch" | "ls-remote" | "merge-base" | "push" | "rev-parse" | "update-ref")), _)
+        | ("gh", Some(action @ "api"), _) => format!("{program} {action}"),
+        _ => program.escape_debug().to_string(),
+    }
+}
+
 fn finished<S: AsRef<str>>(words: &[S], result: std::io::Result<std::process::Output>) -> Outcome<std::process::Output> {
-    let output = result.map_err(|error| fail(127, format!("{}: {error}", words[0].as_ref())))?;
+    let output = result.map_err(|error| fail(127, format!("kit: `{}`: {error}", command_name(words))))?;
     if output.status.success() {
         return Ok(output);
     }
-    // The child's own error can be empty or lost in a filter, so name the command that ended the tool.
     let code = shell_code(output.status);
-    let shown: Vec<&str> = words.iter().map(AsRef::as_ref).take(SHOWN_WORDS).collect();
-    Err(fail(code, format!("kit: `{}{}` exited {code}", shown.join(" "), if words.len() > SHOWN_WORDS { " …" } else { "" })))
+    Err(fail(code, format!("kit: `{}` exited {code}", command_name(words))))
 }
 
 /// Run `words` and return its stdout without the final newlines. Its stderr goes to ours.
@@ -96,8 +113,16 @@ mod tests {
 
     #[test]
     fn a_failed_command_is_named_with_its_exit_code() {
-        let failure = quiet(&["sh", "-c", "exit 3", "a", "b", "c", "long template"]).unwrap_err();
-        assert_eq!((failure.code, failure.message.as_deref()), (3, Some("kit: `sh -c exit 3 a b c …` exited 3")));
+        let failure = quiet(&["sh", "-c", "exit 3"]).unwrap_err();
+        assert_eq!((failure.code, failure.message.as_deref()), (3, Some("kit: `sh` exited 3")));
         assert_eq!(read(&["false"]).unwrap_err().message.as_deref(), Some("kit: `false` exited 1"));
+    }
+
+    #[test]
+    fn command_names_omit_option_values_and_other_payloads() {
+        assert_eq!(command_name(&["jj", "--at-op", "operation-id", "--quiet", "git", "push", "remote"]), "jj git push");
+        assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "remote"]), "git push");
+        assert_eq!(command_name(&["gh", "pr", "view", "12"]), "gh pr view");
+        assert_eq!(command_name(&["jj", "log", "git"]), "jj log");
     }
 }
