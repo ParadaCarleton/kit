@@ -120,7 +120,7 @@ fn worktree_discovery_visits_a_linked_container_once() {
     fs::write(workspace.join(".jj/repo"), "../../repo").unwrap();
     std::os::unix::fs::symlink(&container, workspace.join(".worktrees")).unwrap();
     let mut found = Vec::new();
-    worktrees(root.path(), &mut HashSet::new(), &mut found).unwrap();
+    worktrees(root.path(), &mut found).unwrap();
     assert_eq!(found, [workspace]);
 }
 

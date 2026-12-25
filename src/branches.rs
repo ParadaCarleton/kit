@@ -96,23 +96,17 @@ fn store(directory: &Path) -> io::Result<PathBuf> {
     if store.is_dir() { Ok(store) } else { Err(io::ErrorKind::NotADirectory.into()) }
 }
 
-/// Collect the workspace folders in the `.worktrees` of `checkout` and, nested, in theirs.
-fn worktrees(checkout: &Path, visited: &mut HashSet<PathBuf>, found: &mut Vec<PathBuf>) -> io::Result<()> {
+/// Collect the workspace folders in the `.worktrees` of `checkout` and, nested, in theirs. A linked `.worktrees` can lead back here.
+fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     let folder = checkout.join(".worktrees");
-    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", folder.display()));
-    match folder.metadata() {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(()),
-        Err(error) => return Err(named(error)),
-    }
-    if !visited.insert(folder.canonicalize().map_err(named)?) {
+    if folder.is_symlink() || !folder.is_dir() {
         return Ok(());
     }
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", folder.display()));
     for entry in fs::read_dir(&folder).map_err(named)? {
         let entry = entry.map_err(named)?;
         if entry.file_type().map_err(named)?.is_dir() {
-            worktrees(&entry.path(), visited, found)?;
+            worktrees(&entry.path(), found)?;
             if entry.path().join(".jj/repo").is_file() {
                 found.push(entry.path());
             }
@@ -130,7 +124,7 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
         return Ok(());
     }
     let mut folders = Vec::new();
-    if let Err(error) = worktrees(root, &mut HashSet::new(), &mut folders) {
+    if let Err(error) = worktrees(root, &mut folders) {
         eprintln!("branches: cannot finish looking for moved workspaces: {error}");
     }
     folders.retain(|folder| !workspaces.iter().any(|workspace| workspace.root.as_ref() == Some(folder)));
@@ -162,16 +156,7 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
                     eprintln!("  {}", folder.display());
                 }
             }
-            None => {
-                let advice = if name.starts_with(|first: char| first.is_ascii_alphanumeric())
-                    && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-                {
-                    format!("run `jj workspace forget {name}`")
-                } else {
-                    "give its exact workspace name to jj workspace forget".to_owned()
-                };
-                eprintln!("branches: workspace {name} has no folder at {recorded}: if that folder was deleted, {advice}");
-            }
+            None => eprintln!("branches: workspace {name} has no folder at {recorded}: if that folder was deleted, forget the workspace"),
         }
     }
     Ok(())

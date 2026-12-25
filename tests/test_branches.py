@@ -266,7 +266,7 @@ def test_a_missing_folder_hides_no_branch_and_keeps_its_workspace(repository: Re
         assert r.statuses(*options) == {"renamed": status, "deeper": status, "deleted": status, "other": "active", "nested": "active"}
         assert set(done.stderr.splitlines()) == {
             *(f"branches: workspace {name} is in {folder}, but jj records {folders[name]}: move the folder back, or link the old path to it" for name, folder in moved.items()),
-            *(f"branches: workspace {name} has no folder at {folders[name]}: if that folder was deleted, run `jj workspace forget {name}`" for name in ("deeper", "deleted")),
+            *(f"branches: workspace {name} has no folder at {folders[name]}: if that folder was deleted, forget the workspace" for name in ("deeper", "deleted")),
             f"branches: jj cannot open the workspace in {deeper}, whose `.jj/repo` names no repository: it can be one that has no folder",
         }
         assert (moved["renamed"] / "renamed.txt").exists() and (deeper / "deeper.txt").exists() and moved["nested"].is_dir()
@@ -287,19 +287,6 @@ def test_moved_workspaces_can_share_a_working_copy_commit(repository: Repository
     assert done.returncode == 0, done.stderr
     assert f"workspace left is in {left_moved}, but jj records {left}:" in done.stderr
     assert f"workspace right is in {right_moved}, but jj records {right}:" in done.stderr
-
-
-def test_forget_advice_does_not_split_a_workspace_name(repository: Repository) -> None:
-    r = repository
-    r.workspace("gone")
-    r.workspace("live")
-    missing = r.workspace("gone live")
-    shutil.rmtree(missing)
-    done = r.run()
-    assert done.returncode == 0, done.stderr
-    assert f"workspace gone live has no folder at {missing}:" in done.stderr
-    assert "give its exact workspace name to jj workspace forget" in done.stderr
-    assert "jj workspace forget gone live" not in done.stderr
 
 
 def test_moved_workspace_with_a_copy_reports_both_folders(repository: Repository) -> None:
