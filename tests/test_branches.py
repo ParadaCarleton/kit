@@ -275,6 +275,19 @@ def test_a_missing_folder_hides_no_branch_and_keeps_its_workspace(repository: Re
     assert not any(f"workspace {name}" in r.run().stderr for name in moved)
 
 
+def test_a_folder_it_cannot_read_is_not_called_missing(repository: Repository) -> None:
+    r = repository
+    closed = r.workspace("closed")
+    r.workspace("open")
+    closed.chmod(0o000)
+    try:
+        done = r.run()
+    finally:
+        closed.chmod(0o700)
+    assert done.returncode == 0 and "| open |" in done.stdout and "| closed |" in done.stdout, done.stderr
+    assert done.stderr == f"branches: cannot look for workspace closed in {closed}: Permission denied (os error 13)\n"
+
+
 def test_moved_workspaces_can_share_a_working_copy_commit(repository: Repository) -> None:
     r = repository
     left = r.workspace("left")

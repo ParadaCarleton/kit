@@ -118,8 +118,11 @@ fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
 /// Report each workspace without a folder at the path that jj records. jj keeps the old path of a folder that someone moves,
 /// so a missing folder does not show that the workspace is unused.
 fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
-    let has_folder = |path: &Path| path.join(".jj/repo").exists();
-    let missing: Vec<(&str, &Path)> = workspaces.iter().filter_map(|workspace| Some((workspace.name.as_str(), workspace.root.as_deref()?))).filter(|(_, path)| !has_folder(path)).collect();
+    let is_missing = |(name, path): &(&str, &Path)| path.join(".jj/repo").try_exists().map_or_else(|error| {
+        eprintln!("branches: cannot look for workspace {name} in {}: {error}", path.display());
+        false
+    }, |exists| !exists);
+    let missing: Vec<(&str, &Path)> = workspaces.iter().filter_map(|workspace| Some((workspace.name.as_str(), workspace.root.as_deref()?))).filter(is_missing).collect();
     if missing.is_empty() {
         return Ok(());
     }
