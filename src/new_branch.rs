@@ -130,6 +130,9 @@ pub fn main(arguments: &Arguments) -> Outcome {
     if inside.is_some() && parent == root {
         return Err(refuse("--inside names the main checkout: a branch there needs a row, so pass --owner and --purpose"));
     }
+    if Path::new(&jj(&parent, &["root"])?) != parent {
+        return Err(refuse(format_args!("{} lost its .jj folder, so --rev would name commits of another workspace", parent.display())));
+    }
     let workspace = parent.join(".worktrees").join(name);
     if fs::symlink_metadata(&workspace).is_ok() {
         return Err(refuse(format_args!("{} exists", workspace.display())));

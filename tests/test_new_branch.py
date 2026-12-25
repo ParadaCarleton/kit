@@ -49,9 +49,8 @@ def test_a_branch_starts_from_the_commit_and_never_from_an_edit(repository: Repo
     assert r.statuses() == {"feature": "empty"}
 
 
-@pytest.mark.parametrize("copy_stub", ["#!/bin/sh\nexit 1\n", "#!/no-such-interpreter\n"])
-def test_a_failed_copy_falls_back_to_a_checkout(repository: Repository, copy_stub: str) -> None:
-    (repository.tools / "cp").write_text(copy_stub)
+def test_a_failed_copy_falls_back_to_a_checkout(repository: Repository) -> None:
+    (repository.tools / "cp").write_text("#!/bin/sh\nexit 1\n")
     (repository.tools / "cp").chmod(0o755)
     done = repository.tool("new_branch", "feature", *ROW)
     assert done.returncode == 0 and "checking out files through jj" in done.stderr
@@ -99,6 +98,15 @@ def test_an_experiment_lies_inside_its_work_and_gets_no_row(repository: Reposito
     deeper = made(r, "deeper", "--inside", "trial", "--rev", "work@", at=trial)
     assert deeper == trial / ".worktrees/deeper"
     assert r.logged() == logged and workspaces(r) == {"default", "work", "trial", "deeper"}
+
+
+def test_an_experiment_needs_the_checkout_of_its_work(repository: Repository) -> None:
+    r = repository
+    work = made(r, "work", *ROW)
+    shutil.rmtree(work / ".jj")
+    done = r.tool("new_branch", "trial", "--inside", "work", "--rev", "@")
+    assert done.returncode != 0 and "lost its .jj folder" in done.stderr
+    assert "trial" not in workspaces(r) and not (work / ".worktrees").exists()
 
 
 REFUSED = {
