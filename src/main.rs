@@ -1,6 +1,5 @@
 //! `kit`: the workflow tools of one laptop in one binary. A link named after a command runs that command, so
 //! `wait-until -i 60 -- CHECK` and `kit wait-until -i 60 -- CHECK` are the same call.
-mod command_scope;
 mod find_macdev;
 mod install;
 mod land_pr;
@@ -11,7 +10,7 @@ mod transcripts;
 mod wait_until;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -40,11 +39,6 @@ enum Tool {
         /// Open a TCP stream to this port of the Mac, as an ssh `ProxyCommand`
         #[arg(long, value_name = "PORT")]
         connect: Option<u16>,
-    },
-    /// Run one Claude Code command in its own systemd scope (`CLAUDE_CODE_SHELL_PREFIX`)
-    CommandScope {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<OsString>,
     },
     /// Install this binary as `~/.local/bin/kit`, with a link for each tool that sessions call by name
     Install,
@@ -86,7 +80,6 @@ fn main() -> ExitCode {
         Tool::Transcripts(arguments) => transcripts::main(&arguments),
         Tool::Review { words } => review::main(&words),
         Tool::FindMacdev { connect } => find_macdev::main(connect),
-        Tool::CommandScope { command } => Err(command_scope::main(&command.join(OsStr::new(" ")))),
         Tool::Install => install::main(),
         Tool::MainCommit { message, files } => main_commit::main(&message, &files),
         Tool::LandPr { pr, expect_head } => land_pr::main(&pr.to_string(), expect_head.as_deref()),
