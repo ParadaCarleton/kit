@@ -303,6 +303,13 @@ def test_an_older_row_of_a_reused_name_never_prunes_the_new_workspace(repository
     assert [row[2] for row in r.logged()] == ["owner", "unlogged"]
 
 
+def test_an_unlogged_workspace_name_can_contain_a_quote(repository: Repository) -> None:
+    name = 'quoted"branch'
+    repository.workspace(name)
+    assert repository.statuses("--prune") == {name: "empty"}
+    assert repository.logged()[0][0] == name
+
+
 def test_a_landed_workspace_that_edits_mains_own_commit_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("in-place", work="work")

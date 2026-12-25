@@ -164,6 +164,20 @@ type Place = usize;
 /// One flag for each commit of a history.
 type Places = Vec<bool>;
 
+#[derive(Deserialize)]
+struct Workspace {
+    name: String,
+    root: Option<PathBuf>,
+    head: String,
+}
+
+/// Read workspace names and paths without interpreting tabs or newlines as delimiters.
+fn workspaces(root: &Path) -> Outcome<Vec<Workspace>> {
+    let template = r#"json({"name" => name, "root" => root, "head" => target.commit_id()}) ++ "\n""#;
+    let listing = jj(root, &["workspace", "list", "-T", template])?;
+    listing.lines().map(|line| serde_json::from_str(line).map_err(|error| refuse(format_args!("jj workspace list: {error}")))).collect()
+}
+
 struct Commit {
     id: String,
     change: String,
@@ -263,10 +277,9 @@ impl History {
     /// The history of every workspace head, of `main` and of each base in `bases`, from three jj processes. `diffs` covers
     /// the unlanded commits of the workspaces `names` that a commit on `main` may copy.
     fn load(root: &Path, bases: &BTreeSet<&str>, names: &[&str], pull_requests: HashMap<String, PullRequest>) -> Outcome<History> {
-        let listing = jj(root, &["workspace", "list", "-T", r#"name ++ "\t" ++ target.commit_id() ++ "\n""#])?;
-        let heads: Vec<(&str, &str)> = listing.lines().filter_map(|line| line.split_once('\t')).collect();
+        let workspaces = workspaces(root)?;
         // the heads listed here, so one that moves meanwhile stays in the log
-        let starts: Vec<&str> = std::iter::once("main").chain(bases.iter().copied()).chain(heads.iter().map(|(_, commit)| *commit)).collect();
+        let starts: Vec<&str> = std::iter::once("main").chain(bases.iter().copied()).chain(workspaces.iter().map(|workspace| workspace.head.as_str())).collect();
         let log = jj(root, &["log", "--no-graph", "-r", &format!("::({})", starts.join(" | ")), "-T", HISTORY])?;
         let (commits, main) = parse_history(&log).ok_or_else(|| refuse("jj log printed an unexpected history"))?;
         let nothing = vec![false; commits.len()];
@@ -275,8 +288,13 @@ impl History {
         for place in first_parent_chain(&commits, main, &nothing) {
             main_line[place] = true;
         }
+        let heads = workspaces.into_iter().map(|workspace| {
+            let place = commits.iter().position(|commit| commit.id == workspace.head)
+                .ok_or_else(|| refuse(format_args!("jj log omitted the head of {}", workspace.name)))?;
+            Ok((workspace.name, place))
+        }).collect::<Outcome<_>>()?;
         let mut history = History {
-            heads: heads.iter().filter_map(|(name, id)| Some(((*name).to_owned(), commits.iter().position(|commit| commit.id == *id)?))).collect(),
+            heads,
             main_by_change: HashMap::new(),
             main_by_description: HashMap::new(),
             diffs: HashMap::new(),
@@ -622,17 +640,23 @@ impl Pruner<'_> {
 /// A row for each workspace that `rows` lacks.
 fn unlogged(root: &Path, rows: &[Row]) -> Outcome<Vec<Row>> {
     let latest: HashMap<&str, &Row> = rows.iter().map(|row| (row.name.as_str(), row)).collect();
-    let listing = jj(root, &["workspace", "list", "-T", r#"name ++ "\t" ++ root ++ "\n""#])?;
-    let mut names = Vec::new();
-    for (name, path) in listing.lines().filter_map(|line| line.split_once('\t')).filter(|(name, _)| *name != "default") {
-        if !latest.get(name).map_or(Ok(false), |row| row.describes(Path::new(path)))? {
-            names.push(name);
+    let mut pending = Vec::new();
+    for workspace in workspaces(root)?.into_iter().filter(|workspace| workspace.name != "default") {
+        if workspace.name.contains(['\t', '\r', '\n']) {
+            return Err(refuse(format_args!("workspace name {:?} cannot be recorded in branches.tsv", workspace.name)));
+        }
+        let recorded = match (latest.get(workspace.name.as_str()), &workspace.root) {
+            (Some(row), Some(path)) => row.describes(path)?,
+            _ => false,
+        };
+        if !recorded {
+            pending.push(workspace);
         }
     }
     let now = TimeZone::system().to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%dT%H:%M:%S").to_string();
-    names.par_iter().map(|name| {
-        let base = jj(root, &["log", "--no-graph", "-r", &format!(r#"latest(fork_point("{name}"@ | main))"#), "-T", "commit_id"])?;
-        Ok(Row { name: (*name).to_owned(), created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })
+    pending.into_par_iter().map(|workspace| {
+        let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(fork_point({} | main))", workspace.head), "-T", "commit_id"])?;
+        Ok(Row { name: workspace.name, created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })
     }).collect()
 }
 
