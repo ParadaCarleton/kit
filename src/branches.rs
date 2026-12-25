@@ -1,11 +1,11 @@
-//! Print every jj workspace and every branch that `new_branch` logged (`branches.tsv` of the main checkout) with its status.
+//! List each jj workspace and branch in the main checkout's `branches.tsv` ledger.
 //!
-//! A workspace the log lacks gets a row with its fork point from `main` as its base; `--prune` logs that row, so a later
-//! fast-forward landing moves the workspace past its base. A row written before `jj workspace add` made its workspace
-//! belongs to an older branch of that name: the log lacks the workspace.
+//! Use the fork point from `main` as the base for unlogged workspaces.
+//! Record these workspaces during `--prune` so later fast-forward landings can advance past their bases.
+//! A ledger row older than the workspace describes a previous use of its name.
 //!
-//! `--prune` forgets each `landed` or `closed` workspace (never an `empty` one, which a new agent may be using) and deletes
-//! its directory, once a snapshot shows no uncommitted edit and every file jj does not track is disposable.
+//! `--prune` forgets and deletes clean `landed` and `closed` workspaces.
+//! Preserve uncommitted edits and untracked files outside the disposable set.
 use crate::process::{Failure, Outcome, fail, read_in};
 use jiff::{ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
@@ -137,15 +137,13 @@ impl PullRequest {
     }
 }
 
-/// Each head commit's PR: its newest open PR, else its newest. Keyed by commit, so a workspace finds its PR whatever its
-/// bookmark is named.
+/// Index PRs by head commit. Prefer the newest open PR for each commit, then the newest PR.
 fn by_head(mut listing: Vec<PullRequest>) -> HashMap<String, PullRequest> {
     listing.sort_by_key(|request| (request.state == PullRequestState::Open, request.number));
     listing.into_iter().map(|request| (request.head_ref_oid.clone(), request)).collect()
 }
 
-/// The repository's GitHub PRs. Without GitHub (offline, logged out) none, with a line on stderr: statuses then come from
-/// history alone, and no workspace prunes on a PR state.
+/// Load the repository's GitHub PRs. Report lookup failures and use local history when GitHub is unavailable.
 fn pull_requests(root: &Path) -> Outcome<HashMap<String, PullRequest>> {
     let mut command = Command::new("gh");
     command.args(["pr", "list", "--state", "all", "--limit", "5000", "--json", PULL_REQUEST_FIELDS]).current_dir(root);
@@ -274,8 +272,8 @@ fn parse_history(log: &str) -> Option<(Vec<Commit>, Place)> {
 }
 
 impl History {
-    /// The history of every workspace head, of `main` and of each base in `bases`, from three jj processes. `diffs` covers
-    /// the unlanded commits of the workspaces `names` that a commit on `main` may copy.
+    /// Load the history of each workspace head, `main`, and the supplied bases.
+    /// Load candidate diffs for the named workspaces.
     fn load(root: &Path, bases: &BTreeSet<&str>, names: &[&str], pull_requests: HashMap<String, PullRequest>) -> Outcome<History> {
         let workspaces = workspaces(root)?;
         // the heads listed here, so one that moves meanwhile stays in the log
@@ -329,8 +327,8 @@ impl History {
         [self.main_by_change.get(&commit.change), described].into_iter().flatten().flatten().copied().collect()
     }
 
-    /// Whether a commit that `main` gained after `base` copies the one at `place`, with the same text diff. A binary change
-    /// never counts as copied, since its diff names no content.
+    /// Check for a matching text diff from a main commit added after `base`.
+    /// Exclude binary changes because their diffs omit content.
     fn landed_copy(&self, place: Place, before_base: &[bool]) -> bool {
         let copies: Vec<Place> = self.main_copies(place).into_iter().filter(|copy| !before_base[*copy]).collect();
         if copies.is_empty() {
@@ -387,8 +385,8 @@ fn marked(places: &[bool]) -> impl Iterator<Item = Place> {
     places.iter().enumerate().filter(|(_, marked)| **marked).map(|(place, _)| place)
 }
 
-/// Each commit's git diff with its context and offsets, from one jj process. A copy rebased past nearby edits differs and
-/// stays unlanded: a missed prune, never a wrong one.
+/// Read each Git diff with its context and offsets in one jj process.
+/// Retain the context so differences after a rebase can prevent pruning.
 fn diffs(root: &Path, commits: &[Commit], places: &BTreeSet<Place>) -> Outcome<HashMap<Place, Diff>> {
     if places.is_empty() {
         return Ok(HashMap::new());
@@ -469,8 +467,8 @@ impl fmt::Display for Pruning {
     }
 }
 
-/// Add to `found` each file and link below `folder` of `workspace` that jj does not track, ignored ones included. An
-/// unreadable folder is an error, so unread files never count as absent.
+/// Collect untracked files and links below `folder`, including ignored files.
+/// Return an error for an unreadable folder.
 fn untracked(workspace: &Path, folder: &Path, tracked: &HashSet<PathBuf>, found: &mut Vec<PathBuf>) -> io::Result<()> {
     let named = |error: io::Error| io::Error::new(error.kind(), format!("branches: {}: {error}", folder.display()));
     for entry in fs::read_dir(folder).map_err(named)? {
@@ -504,8 +502,7 @@ fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     }
 }
 
-/// Whether the untracked `path` in `workspace` (`ROOT/.worktrees/NAME`) holds nothing worth keeping: a cache, a link (its
-/// removal leaves the target) or a byte copy of the main checkout's file at the same path.
+/// Allow known caches, links, and byte copies of files stored directly in the main checkout.
 fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     let cached = path.parent().is_some_and(|folder| folder.iter().any(|part| CACHES.iter().any(|cache| part == *cache)));
     let (copy, original) = (workspace.join(path), root.join(path));
@@ -588,8 +585,8 @@ impl Pruner<'_> {
         Ok(store == self.root.join(".jj/repo").canonicalize()?)
     }
 
-    /// Read the status of a landed or closed row again, since the branch may have gained a commit, then prune its workspace
-    /// right after the check or say on stderr what it must keep.
+    /// Recheck a landed or closed workspace before pruning.
+    /// Report the reason when the workspace must stay.
     fn prune(&self, row: &Row) -> Outcome<(Status, Pruning)> {
         let outcome = self.checked_prune(row);
         if outcome.is_err() {
