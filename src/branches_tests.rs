@@ -103,6 +103,19 @@ fn a_date_without_a_time_counts_as_the_end_of_its_day() {
 }
 
 #[test]
+fn worktree_discovery_visits_a_linked_container_once() {
+    let root = tempfile::TempDir::new().unwrap();
+    let container = root.path().join(".worktrees");
+    let workspace = container.join("workspace");
+    fs::create_dir_all(workspace.join(".jj")).unwrap();
+    fs::write(workspace.join(".jj/repo"), "../../repo").unwrap();
+    std::os::unix::fs::symlink(&container, workspace.join(".worktrees")).unwrap();
+    let mut found = Vec::new();
+    worktrees(root.path(), &mut HashSet::new(), &mut found).unwrap();
+    assert_eq!(found, [workspace]);
+}
+
+#[test]
 fn only_caches_links_and_byte_copies_are_disposable() {
     let root = tempfile::TempDir::new().unwrap();
     let workspace = root.path().join(".worktrees/feat");
