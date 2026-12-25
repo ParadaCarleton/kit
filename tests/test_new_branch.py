@@ -12,7 +12,7 @@ ROW = ("--owner", "tester", "--purpose", "a purpose")
 
 def made(repository: Repository, *words: str, at: Path | None = None) -> Path:
     done = repository.tool("new_branch", *words, at=at)
-    assert done.returncode == 0, done.stderr
+    assert done.returncode == 0 and done.stderr == "", done.stderr
     return Path(done.stdout.splitlines()[-1])
 
 
@@ -98,6 +98,15 @@ def test_an_experiment_lies_inside_its_work_and_gets_no_row(repository: Reposito
     deeper = made(r, "deeper", "--inside", "trial", "--rev", "work@", at=trial)
     assert deeper == trial / ".worktrees/deeper"
     assert r.logged() == logged and workspaces(r) == {"default", "work", "trial", "deeper"}
+
+
+def test_a_failed_checkout_shows_the_words_of_jj(repository: Repository) -> None:
+    real = shutil.which("jj")
+    (repository.tools / "jj").write_text(f'#!/bin/sh\n[ "$2" = sparse ] && {{ echo "the disk is full" >&2; exit 3; }}\nexec {real} "$@"\n')
+    (repository.tools / "jj").chmod(0o755)
+    done = repository.tool("new_branch", "feature", *ROW)
+    assert done.returncode == 3 and done.stdout == ""
+    assert "the disk is full" in done.stderr and "kit: `jj sparse` exited 3" in done.stderr
 
 
 def test_an_experiment_needs_the_checkout_of_its_work(repository: Repository) -> None:

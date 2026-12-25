@@ -4,7 +4,7 @@
 //! jj adds it with no files, the tracked files whose content matches the revision are copied, and `jj sparse reset` checks
 //! out the rest. A file that differs from the revision is never copied, so an interrupted run leaves no stale edit.
 use crate::checkout::{jj, main_checkout, stamp};
-use crate::process::{Failure, Outcome, fail, read_in};
+use crate::process::{Failure, Outcome, fail, hushed_in, read_in};
 use clap::Args;
 use std::ffi::OsStr;
 use std::fmt;
@@ -162,7 +162,7 @@ pub fn main(arguments: &Arguments) -> Outcome {
     fs::create_dir_all(parent.join(".worktrees"))?; // `jj workspace add` makes no parent folder
     read_in(&root, &["jj", "--quiet", "workspace", "add", "--sparse-patterns", "empty", "--name", name, "-r", base, path])?;
     copy(&files, &source, &workspace);
-    read_in(&workspace, &["jj", "--quiet", "sparse", "reset"])?;
+    hushed_in(&workspace, &["jj", "--quiet", "sparse", "reset"])?; // it warns that it skipped each copied file
     let changes = || read_in(&workspace, &["jj", "diff", "--summary"]);
     if !changes()?.is_empty() {
         read_in(&workspace, &["jj", "--quiet", "restore"])?; // a source file edited between its hash and its copy arrives stale

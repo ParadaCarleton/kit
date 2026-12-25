@@ -84,6 +84,15 @@ pub fn read_in<S: AsRef<str>>(directory: &std::path::Path, words: &[S]) -> Outco
     finished(words, command(words).current_dir(directory).stderr(Stdio::inherit()).output()).map(|output| output.stdout)
 }
 
+/// Run `words` in `directory` and drop its output. Show its stderr only when it fails, for a command that warns about its normal work.
+pub fn hushed_in<S: AsRef<str>>(directory: &std::path::Path, words: &[S]) -> Outcome {
+    let result = command(words).current_dir(directory).output();
+    if let Some(output) = result.as_ref().ok().filter(|output| !output.status.success()) {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    finished(words, result).map(drop)
+}
+
 /// Run `words` and drop its stdout. Its stderr goes to ours.
 pub fn quiet<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::null()).stderr(Stdio::inherit()).output()).map(drop)
