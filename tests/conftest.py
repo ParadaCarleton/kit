@@ -15,7 +15,7 @@ IGNORED = ".worktrees/\n.venv\nbuild/\n.claude/chats\n.codex/.hooks.json.backup-
 class Repository:
     """A jj repository with `main` on one commit, and workspaces in `.worktrees/`."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *, colocate: bool = True) -> None:
         self.root = folder / "repository"
         self.tools = folder / "tools"
         self.settings = folder / "jj.toml"
@@ -24,7 +24,7 @@ class Repository:
         self.settings.write_text("")
         self.env = {**os.environ, "PATH": f"{self.tools}:{os.environ['PATH']}", "JJ_USER": "tester", "JJ_EMAIL": "tester@example.com", "JJ_CONFIG": str(self.settings)}
         self.pull_requests({})
-        self.jj("git", "init")
+        self.jj("git", "init", "--colocate" if colocate else "--no-colocate")
         (self.root / ".gitignore").write_text(IGNORED)
         self.jj("commit", "-m", "base")
         self.jj("bookmark", "create", "main", "-r", "@-")

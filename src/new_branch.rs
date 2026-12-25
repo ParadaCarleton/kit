@@ -88,7 +88,7 @@ fn matching<'a>(files: Vec<Tracked<'a>>, source: &Path) -> Outcome<Vec<&'a Path>
     }).collect();
     let mut same = Vec::new();
     for batch in present.chunks(BATCH) {
-        let done = Command::new("git").args(["hash-object", "--"]).args(batch.iter().map(|file| file.path)).current_dir(source).output()?;
+        let done = Command::new("git").args(["hash-object", "--no-filters", "--"]).args(batch.iter().map(|file| file.path)).current_dir(source).output()?;
         let digests: Vec<&[u8]> = done.stdout.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).collect();
         if !done.status.success() || digests.len() != batch.len() {
             return Err(refuse(format_args!("git hash-object in {}: {}", source.display(), String::from_utf8_lossy(&done.stderr).trim())));
@@ -99,15 +99,17 @@ fn matching<'a>(files: Vec<Tracked<'a>>, source: &Path) -> Outcome<Vec<&'a Path>
 }
 
 /// Copy `files` from `source` into `workspace`, as reflinks where the filesystem has them.
-fn copy(files: &[&Path], source: &Path, workspace: &Path) -> Outcome {
+fn copy(files: &[&Path], source: &Path, workspace: &Path) {
     for batch in files.chunks(BATCH) {
-        let copied = Command::new("cp").args(["-a", "--reflink=auto", "--parents", "-t"]).arg(workspace).arg("--").args(batch).current_dir(source).status()?;
-        if !copied.success() {
-            eprintln!("new_branch: the copy ended with {copied}; checking out files through jj");
-            return Ok(());
-        }
+        let copied = Command::new("cp").args(["-a", "--reflink=auto", "--parents", "-t"]).arg(workspace).arg("--").args(batch).current_dir(source).status();
+        let problem = match copied {
+            Ok(status) if status.success() => continue,
+            Ok(status) => status.to_string(),
+            Err(error) => error.to_string(),
+        };
+        eprintln!("new_branch: the copy failed ({problem}); checking out files through jj");
+        return;
     }
-    Ok(())
 }
 
 pub fn main(arguments: &Arguments) -> Outcome {
@@ -150,12 +152,13 @@ pub fn main(arguments: &Arguments) -> Outcome {
         return Err(refuse(format_args!("--from {} is not a directory", source.display())));
     }
     let source = source.canonicalize()?;
-    let tree = read_in(&root, &["git", "ls-tree", "-r", "-z", base])?;
+    let store = format!("--git-dir={}", jj(&root, &["git", "root"])?); // the main checkout may have no `.git`
+    let tree = read_in(&root, &["git", &store, "ls-tree", "-r", "-z", base])?;
     let files = matching(regular_files(&tree).ok_or_else(|| refuse("git ls-tree printed an unexpected line"))?, &source)?;
     let path = workspace.to_str().ok_or_else(|| refuse(format_args!("{} is not UTF-8", workspace.display())))?;
     fs::create_dir_all(parent.join(".worktrees"))?; // `jj workspace add` makes no parent folder
     read_in(&root, &["jj", "--quiet", "workspace", "add", "--sparse-patterns", "empty", "--name", name, "-r", base, path])?;
-    copy(&files, &source, &workspace)?;
+    copy(&files, &source, &workspace);
     read_in(&workspace, &["jj", "--quiet", "sparse", "reset"])?;
     let changes = || read_in(&workspace, &["jj", "diff", "--summary"]);
     if !changes()?.is_empty() {

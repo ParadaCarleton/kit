@@ -1,6 +1,7 @@
 """Tests for `new_branch` against real jj repositories."""
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -48,12 +49,43 @@ def test_a_branch_starts_from_the_commit_and_never_from_an_edit(repository: Repo
     assert r.statuses() == {"feature": "empty"}
 
 
-def test_a_failed_copy_falls_back_to_a_checkout(repository: Repository) -> None:
-    (repository.tools / "cp").write_text("#!/bin/sh\nexit 1\n")
+@pytest.mark.parametrize("copy_stub", ["#!/bin/sh\nexit 1\n", "#!/no-such-interpreter\n"])
+def test_a_failed_copy_falls_back_to_a_checkout(repository: Repository, copy_stub: str) -> None:
+    (repository.tools / "cp").write_text(copy_stub)
     (repository.tools / "cp").chmod(0o755)
     done = repository.tool("new_branch", "feature", *ROW)
     assert done.returncode == 0 and "checking out files through jj" in done.stderr
     assert (repository.path("feature") / ".gitignore").is_file()
+
+
+def test_a_branch_uses_jjs_git_store_without_colocation(tmp_path: Path) -> None:
+    r = Repository(tmp_path, colocate=False)
+    assert not (r.root / ".git").exists()
+    workspace = made(r, "feature", *ROW)
+    assert (workspace / ".gitignore").read_bytes() == (r.root / ".gitignore").read_bytes()
+    assert r.jj("diff", "--summary", at=workspace) == ""
+
+
+def test_git_clean_filters_do_not_make_changed_source_bytes_eligible_for_copy(repository: Repository) -> None:
+    r = repository
+    (r.root / ".gitattributes").write_text("note.txt text\n")
+    note = r.root / "note.txt"
+    note.write_bytes(b"committed\n")
+    r.jj("commit", "-m", "add text file")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    note.write_bytes(b"committed\r\n")
+
+    cp_binary = shutil.which("cp")
+    assert cp_binary is not None
+    cp_log = r.tools / "cp-arguments"
+    r.env.update({"REAL_CP": cp_binary, "CP_LOG": str(cp_log)})
+    wrapper = r.tools / "cp"
+    wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$CP_LOG"\nexec "$REAL_CP" "$@"\n')
+    wrapper.chmod(0o755)
+
+    workspace = made(r, "feature", *ROW)
+    assert "note.txt" not in cp_log.read_text().splitlines()
+    assert (workspace / "note.txt").read_bytes() == b"committed\n"
 
 
 def test_an_experiment_lies_inside_its_work_and_gets_no_row(repository: Repository) -> None:
