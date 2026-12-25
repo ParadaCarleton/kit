@@ -320,6 +320,17 @@ def test_a_failed_step_ends_with_a_line_that_says_so(workspace: tuple[Path, dict
     assert all(part not in done.stderr for part in message.splitlines())
 
 
+def test_a_silent_file_show_failure_names_the_command(workspace: tuple[Path, dict[str, str]], tmp_path: Path) -> None:
+    repo, env = workspace
+    (repo / "base.md").write_text("edited\n")
+    reject_show = 'case "$*" in "--ignore-working-copy file show "*) exit 7 ;; esac\nexec "$TOOL" "$@"'
+    done = run([str(SCRIPT), "edit", "base.md"], repo, wrap("jj", reject_show, tmp_path / "failing", env))
+    assert done.returncode == 7, done.stderr
+    assert "kit: `jj file show` exited 7" in done.stderr.splitlines()
+    assert done.stderr.splitlines()[-1].startswith("main-commit: FAILED with exit 7.")
+    assert run(["jj", "file", "show", "-r", "main@github", "base.md"], repo, env).stdout == "base\n"
+
+
 def test_lock_timeout_names_the_lock_in_the_last_line(workspace: tuple[Path, dict[str, str]]) -> None:
     repo, env = workspace
     (repo / "added.md").write_text("edit\n")

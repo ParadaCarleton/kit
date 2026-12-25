@@ -73,8 +73,13 @@ fn finished<S: AsRef<str>>(words: &[S], result: std::io::Result<std::process::Ou
 
 /// Run `words` and return its stdout without the final newlines. Its stderr goes to ours.
 pub fn read<S: AsRef<str>>(words: &[S]) -> Outcome<String> {
-    let output = finished(words, command(words).stderr(Stdio::inherit()).output())?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
+    let stdout = read_bytes(words)?;
+    Ok(String::from_utf8_lossy(&stdout).trim_end_matches('\n').to_owned())
+}
+
+/// Run `words` and return its stdout as bytes. Its stderr goes to ours.
+pub fn read_bytes<S: AsRef<str>>(words: &[S]) -> Outcome<Vec<u8>> {
+    finished(words, command(words).stderr(Stdio::inherit()).output()).map(|output| output.stdout)
 }
 
 /// Run `words` and drop its stdout. Its stderr goes to ours.

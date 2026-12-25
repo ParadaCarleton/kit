@@ -3,7 +3,7 @@
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
 //! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
-use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, token};
+use crate::process::{Failure, Outcome, fail, limit_silent_http, quiet, read, read_bytes, token};
 use rustix::fs::{FlockOperation, fcntl_lock};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -155,14 +155,8 @@ fn check_commit(target: &str, base: &str, files: &[Named]) -> Outcome {
         if kind != "file" {
             continue;
         }
-        let shown = std::process::Command::new("jj")
-            .args(["--ignore-working-copy", "file", "show", "-r", target, "-T", r#""""#, "--", &file.fileset])
-            .stderr(std::process::Stdio::inherit())
-            .output()?;
-        if !shown.status.success() {
-            return Err(Failure { code: crate::process::shell_code(shown.status), message: None });
-        }
-        if shown.stdout.is_empty() {
+        let contents = read_bytes(&["jj", "--ignore-working-copy", "file", "show", "-r", target, "-T", r#""""#, "--", &file.fileset])?;
+        if contents.is_empty() {
             return Err(fail(1, format!("main-commit: {} is empty in local commit {target}. Nothing pushed.", file.path)));
         }
     }
