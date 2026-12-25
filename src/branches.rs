@@ -495,7 +495,7 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     if cached || DISPOSABLE.iter().any(|prefix| name.starts_with(prefix)) || copy.is_symlink() {
         return Ok(true);
     }
-    Ok(original.is_file() && copy.is_file() && same_bytes(&copy, &original)?)
+    Ok(original.is_file() && copy.is_file() && original.canonicalize()? == original && same_bytes(&copy, &original)?)
 }
 
 /// Check the classified commit and preserve any new edits or untracked files.

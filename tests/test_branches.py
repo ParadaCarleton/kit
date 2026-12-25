@@ -134,6 +134,11 @@ def copy_of_main(text: str) -> Callable[[Repository, Path], None]:
     return leave
 
 
+def only_copy_linked_from_main(repository: Repository, workspace: Path) -> None:
+    write("build/output.txt")(repository, workspace)
+    (repository.root / "build").symlink_to(workspace / "build")
+
+
 def file_too_large_to_snapshot(repository: Repository, workspace: Path) -> None:
     repository.settings.write_text("snapshot.max-new-file-size = 64\n")
     (workspace / "large.txt").write_text("over the size limit\n" * 8)
@@ -156,6 +161,7 @@ LEFTOVERS: dict[str, tuple[Callable[[Repository, Path], None], str | None]] = {
     "a copy of an ignored file": (copy_of_main("the main checkout's ignored file\n"), None),
     "no git folder": (no_git_folder, None),
     "an edited copy": (copy_of_main("an edited copy\n"), "untracked build/output.txt"),
+    "the only copy reached through a main-checkout link": (only_copy_linked_from_main, "untracked build/output.txt"),
     "an ignored note": (write("build/notes.txt"), "untracked build/notes.txt"),
     "a note where a link belongs": (write(".claude/chats/notes.md"), "untracked .claude/chats/notes.md"),
     "a nested workspace's file": (write(".worktrees/inner/work.txt"), "untracked .worktrees/inner/work.txt"),
