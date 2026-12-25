@@ -40,6 +40,9 @@ fn command<S: AsRef<str>>(words: &[S]) -> Command {
     command
 }
 
+/// The subcommands of `jj` and `gh` that take a second one.
+const GROUPS: [&str; 7] = ["bookmark", "file", "git", "op", "pr", "repo", "workspace"];
+
 /// The program and its subcommand, such as `jj file show`. Argument values stay out: a commit message can be long or private.
 fn command_name<S: AsRef<str>>(words: &[S]) -> String {
     let mut words = words.iter().map(AsRef::as_ref).peekable();
@@ -50,7 +53,9 @@ fn command_name<S: AsRef<str>>(words: &[S]) -> String {
         }
     }
     let plain = |word: &&str| word.starts_with(|first: char| first.is_ascii_lowercase()) && word.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'-'));
-    name.extend(words.take_while(plain).take(2));
+    let verb = words.next_if(plain);
+    let action = verb.filter(|verb| GROUPS.contains(verb)).and_then(|_| words.next_if(plain));
+    name.extend(verb.into_iter().chain(action));
     name.join(" ")
 }
 
@@ -118,7 +123,7 @@ mod tests {
     #[test]
     fn command_names_omit_option_values_and_other_payloads() {
         assert_eq!(command_name(&["jj", "--at-op", "operation-id", "--quiet", "git", "push", "--remote", "github"]), "jj git push");
-        assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "--quiet", "remote"]), "git push");
+        assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "lowercase-remote"]), "git push");
         assert_eq!(command_name(&["gh", "pr", "view", "12"]), "gh pr view");
         assert_eq!(command_name(&["jj", "commit", "-m", "private words"]), "jj commit");
     }
