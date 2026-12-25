@@ -55,7 +55,7 @@ fn host_name(settings: &str) -> Option<&str> {
 
 /// The address of the name that the ssh config gives the Mac.
 fn mdns_address() -> Option<Ipv4Addr> {
-    output("getent", &["ahostsv4", host_name(&output("ssh", &["-G", ALIAS]))?]).split_whitespace().next()?.parse().ok()
+    output("getent", &["ahostsv4", host_name(&output("timeout", &["5", "ssh", "-G", ALIAS]))?]).split_whitespace().next()?.parse().ok()
 }
 
 /// Every address probed one by one, and each subnet scanned.
