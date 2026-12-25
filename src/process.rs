@@ -79,6 +79,11 @@ pub fn read_bytes<S: AsRef<str>>(words: &[S]) -> Outcome<Vec<u8>> {
     finished(words, command(words).stderr(Stdio::inherit()).output()).map(|output| output.stdout)
 }
 
+/// Run `words` in `directory` and return its stdout as bytes. Its stderr goes to ours.
+pub fn read_in<S: AsRef<str>>(directory: &std::path::Path, words: &[S]) -> Outcome<Vec<u8>> {
+    finished(words, command(words).current_dir(directory).stderr(Stdio::inherit()).output()).map(|output| output.stdout)
+}
+
 /// Run `words` and drop its stdout. Its stderr goes to ours.
 pub fn quiet<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::null()).stderr(Stdio::inherit()).output()).map(drop)
