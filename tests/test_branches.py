@@ -273,5 +273,7 @@ def test_without_github_statuses_come_from_history(repository: Repository) -> No
 def test_a_run_inside_a_workspace_lists_the_whole_repository(repository: Repository) -> None:
     inside = repository.workspace("inside")
     repository.workspace("other", work="work")
+    # an unlogged workspace is listed with the time of the run, so two runs could differ
+    (repository.root / "branches.tsv").write_text("".join(f"{name}\t2099-01-01T00:00:00\towner\t{repository.base}\tpurpose\n" for name in ("inside", "other")))
     assert repository.run(at=inside).stdout == repository.run().stdout
     assert set(repository.statuses()) == {"inside", "other"}
