@@ -133,7 +133,7 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
             continue;
         };
         if store == root.join(".jj/repo").canonicalize()? {
-            let names = jj(&folder, &["workspace", "list", "-T", r#"if(target.current_working_copy(), json(name) ++ "\n")"#])?;
+            let names = jj(&folder, &["workspace", "list", "-T", r#"if(self.current_workspace(), json(name) ++ "\n")"#])?;
             for name in names.lines() {
                 moved.insert(serde_json::from_str(name).map_err(|error| refuse(format_args!("jj workspace list: {error}")))?, folder.clone());
             }

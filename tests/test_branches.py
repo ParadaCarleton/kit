@@ -275,6 +275,20 @@ def test_a_missing_folder_hides_no_branch_and_keeps_its_workspace(repository: Re
     assert not any(f"workspace {name}" in r.run().stderr for name in moved)
 
 
+def test_moved_workspaces_can_share_a_working_copy_commit(repository: Repository) -> None:
+    r = repository
+    left = r.workspace("left")
+    right = r.workspace("right")
+    r.jj("edit", "left@", at=right)
+    assert r.commit("left@") == r.commit("right@")
+    left_moved = left.rename(r.path("left-moved"))
+    right_moved = right.rename(r.path("right-moved"))
+    done = r.run()
+    assert done.returncode == 0, done.stderr
+    assert f"workspace left is in {left_moved}, but jj records {left}:" in done.stderr
+    assert f"workspace right is in {right_moved}, but jj records {right}:" in done.stderr
+
+
 def test_a_workspace_replaced_during_the_run_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("done", work="work")
