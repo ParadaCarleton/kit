@@ -43,6 +43,7 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(REJECTED|MEASURE
 
 /// Each thread waits on its own jj process.
 const THREADS: usize = 8;
+const PULL_REQUEST_FIELDS: &str = "headRefOid,baseRefName,number,state";
 
 fn refuse(message: impl fmt::Display) -> Failure {
     fail(1, format!("branches: {message}"))
@@ -147,7 +148,7 @@ fn by_head(mut listing: Vec<PullRequest>) -> HashMap<String, PullRequest> {
 /// history alone, and no workspace prunes on a PR state.
 fn pull_requests(root: &Path) -> Outcome<HashMap<String, PullRequest>> {
     let mut command = Command::new("gh");
-    command.args(["pr", "list", "--state", "all", "--limit", "5000", "--json", "headRefOid,baseRefName,number,state"]).current_dir(root);
+    command.args(["pr", "list", "--state", "all", "--limit", "5000", "--json", PULL_REQUEST_FIELDS]).current_dir(root);
     let reason = match command.output() {
         Ok(done) if done.status.success() => return serde_json::from_slice(&done.stdout).map(by_head).map_err(|error| refuse(format_args!("gh pr list: {error}"))),
         Ok(done) if done.stderr.is_empty() => format!("gh {}", done.status),
@@ -334,7 +335,7 @@ impl History {
     /// The status of the workspace `name` created on the commit `base`, a key of `base_ancestors`.
     fn status(&self, name: &str, base: &str) -> Status {
         let Some(&head) = self.heads.get(name) else { return Status { state: State::Removed, commit: String::new() } };
-        let at = |state: State, place: Place| Status { state, commit: self.commits[place].id.chars().take(8).collect() };
+        let at = |state: State, place: Place| Status { state, commit: self.commits[place].id.clone() };
         let before_base = &self.base_ancestors[base];
         let excluded: Places = self.on_main.iter().zip(before_base).map(|(main, before)| main | before).collect();
         let own: Vec<Place> = marked(&ancestors(&self.commits, head, &excluded)).collect(); // base..name@ ~ ::main
@@ -424,7 +425,7 @@ impl fmt::Display for State {
     }
 }
 
-/// A workspace's state and the start of the commit id that decided it.
+/// A workspace's state and the commit that decided it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Status {
     state: State,
@@ -538,6 +539,19 @@ struct Pruner<'a> {
 }
 
 impl Pruner<'_> {
+    /// Preserve a closed branch if GitHub can no longer confirm its closure at this commit.
+    fn closed_reason(&self, commit: &str) -> Option<String> {
+        let request = &self.pull_requests[commit];
+        let number = request.number.to_string();
+        let refreshed = read_in(self.root, &["gh", "pr", "view", &number, "--json", PULL_REQUEST_FIELDS])
+            .and_then(|bytes| serde_json::from_slice::<PullRequest>(&bytes).map_err(|error| refuse(format_args!("gh pr view {number}: {error}"))));
+        match refreshed {
+            Ok(current) if current.head_ref_oid == commit && current.state == PullRequestState::Closed => None,
+            Ok(_) => Some(format!("PR {number} changed since classification")),
+            Err(failure) => Some(format!("could not recheck PR {number}: {failure}")),
+        }
+    }
+
     /// Confirm the registered workspace, its directory and its repository store before deleting files.
     fn owns_directory(&self, name: &str, directory: &Path) -> Outcome<bool> {
         if !matches!(Path::new(name).components().next(), Some(Component::Normal(component)) if component == name) {
@@ -582,6 +596,9 @@ impl Pruner<'_> {
         let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
+        }
+        if reason.is_none() && status.state == State::Closed {
+            reason = self.closed_reason(&status.commit);
         }
         if reason.is_none() {
             reason = if self.owns_directory(&row.name, &workspace)? {
@@ -649,8 +666,9 @@ fn list(open: bool, prune: bool) -> Outcome {
     let superseded = (Status { state: State::Superseded, commit: String::new() }, Pruning::Untouched);
     for (number, row) in rows.iter().enumerate() {
         let (Status { state, commit }, pruning) = statuses.get(&number).unwrap_or(&superseded);
+        let head: String = commit.chars().take(8).collect();
         if !open || (state.open() && *pruning == Pruning::Untouched) {
-            table.push(format!("| {} | {} | {} | {} | {state}{pruning} | {commit} | {} |\n", row.name, row.created, row.owner, row.base, row.purpose));
+            table.push(format!("| {} | {} | {} | {} | {state}{pruning} | {head} | {} |\n", row.name, row.created, row.owner, row.base, row.purpose));
         }
     }
     match io::stdout().write_all(table.concat().as_bytes()) {

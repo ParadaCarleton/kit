@@ -54,7 +54,15 @@ class Repository:
         """Let `gh` list a PR to main at the head of each workspace, in this state."""
         listing = [{"headRefOid": self.commit(f'"{name}"@-'), "baseRefName": "main", "number": number, "state": state} for number, (name, state) in enumerate(states.items())]
         (self.tools / "listing.json").write_text(json.dumps(listing))
-        (self.tools / "gh").write_text(f"#!/bin/sh\ncat {self.tools}/listing.json\n")
+        for request in listing:
+            (self.tools / f"pr-{request['number']}.json").write_text(json.dumps(request))
+        (self.tools / "gh").write_text(
+            '#!/bin/sh\n'
+            'case "$2" in\n'
+            '    view) exec cat "$(dirname "$0")/pr-$3.json" ;;\n'
+            '    list) exec cat "$(dirname "$0")/listing.json" ;;\n'
+            'esac\n'
+        )
         (self.tools / "gh").chmod(0o755)
 
     def run(self, *options: str, at: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -230,6 +238,21 @@ def test_a_prune_preserves_work_committed_after_classification(repository: Repos
     assert "working-copy commit changed after classification" in done.stderr
     assert "done" in r.jj("workspace", "list")
     assert (workspace / "new-work.txt").read_text() == "new work\n"
+
+
+def test_a_prune_preserves_a_reopened_pull_request(repository: Repository) -> None:
+    r = repository
+    workspace = r.workspace("done", work="work")
+    r.pull_requests({"done": "CLOSED"})
+    view = r.tools / "pr-0.json"
+    request = json.loads(view.read_text())
+    request["state"] = "OPEN"
+    view.write_text(json.dumps(request))
+
+    done = r.run("--prune")
+    assert done.returncode == 0, done.stderr
+    assert "kept done: PR 0 changed since classification" in done.stderr
+    assert workspace.is_dir() and "done" in r.jj("workspace", "list")
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 folder")
