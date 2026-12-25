@@ -1,0 +1,30 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Rust and jj
+        run: |
+          rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+          mkdir -p ~/.local/bin
+          curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-x86_64-unknown-linux-musl.tar.gz | tar -xz -C ~/.local/bin ./jj
+      - name: Rust tests and lints
+        run: cargo test --locked && cargo clippy --locked --all-targets
+      - name: Command-line tests
+        run: |
+          cargo build --release --locked
+          mkdir -p target/links
+          for tool in branches find-macdev land-pr main-commit new_branch review transcripts wait-until; do ln -s ../release/kit "target/links/$tool"; done
+          uv run --no-project --with pytest --with pytest-xdist python -m pytest -q -n 4 tests
