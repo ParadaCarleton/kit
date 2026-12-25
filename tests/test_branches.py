@@ -289,6 +289,28 @@ def test_moved_workspaces_can_share_a_working_copy_commit(repository: Repository
     assert f"workspace right is in {right_moved}, but jj records {right}:" in done.stderr
 
 
+def test_cannot_open_one_moved_folder_but_still_lists_all_workspaces(repository: Repository) -> None:
+    r = repository
+    broken = r.workspace("broken").rename(r.path("broken-moved"))
+    healthy = r.workspace("healthy")
+    moved = healthy.rename(r.path("healthy-moved"))
+    jj_binary = shutil.which("jj", path=r.env["PATH"])
+    assert jj_binary is not None
+    r.env.update({"REAL_JJ": jj_binary, "BROKEN_WORKSPACE": str(broken)})
+    wrapper = r.tools / "jj"
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'if [ "$PWD" = "$BROKEN_WORKSPACE" ] && [ "$2 $3" = "workspace list" ]; then exit 17; fi\n'
+        'exec "$REAL_JJ" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    done = r.run()
+    assert done.returncode == 0, done.stderr
+    assert f"cannot identify the workspace in {broken}: kit: `jj workspace list` exited 17" in done.stderr
+    assert f"workspace healthy is in {moved}, but jj records {healthy}:" in done.stderr
+    assert r.statuses() == {"broken": "empty", "healthy": "empty"}
+
+
 def test_a_workspace_replaced_during_the_run_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("done", work="work")

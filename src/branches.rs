@@ -103,9 +103,10 @@ fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     if !folder.is_dir() {
         return Ok(());
     }
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", folder.display()));
+    for entry in fs::read_dir(&folder).map_err(named)? {
+        let entry = entry.map_err(named)?;
+        if entry.file_type().map_err(named)?.is_dir() {
             worktrees(&entry.path(), found)?;
             if entry.path().join(".jj/repo").is_file() {
                 found.push(entry.path());
@@ -124,18 +125,25 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
         return Ok(());
     }
     let mut folders = Vec::new();
-    worktrees(root, &mut folders)?;
+    if let Err(error) = worktrees(root, &mut folders) {
+        eprintln!("branches: cannot finish looking for moved workspaces: {error}");
+    }
     folders.retain(|folder| !workspaces.iter().any(|workspace| workspace.root.as_ref() == Some(folder)));
+    let main_store = root.join(".jj/repo").canonicalize()?;
     let mut moved: HashMap<String, PathBuf> = HashMap::new();
     for folder in folders {
         let Ok(store) = store(&folder) else {
             eprintln!("branches: jj cannot open the workspace in {}, whose `.jj/repo` names no repository: it can be one that has no folder", folder.display());
             continue;
         };
-        if store == root.join(".jj/repo").canonicalize()? {
-            let names = jj(&folder, &["workspace", "list", "-T", r#"if(self.current_workspace(), json(name) ++ "\n")"#])?;
-            for name in names.lines() {
-                moved.insert(serde_json::from_str(name).map_err(|error| refuse(format_args!("jj workspace list: {error}")))?, folder.clone());
+        if store == main_store {
+            let name = jj(&folder, &["workspace", "list", "-T", r#"if(self.current_workspace(), json(name) ++ "\n")"#])
+                .and_then(|name| serde_json::from_str::<String>(&name).map_err(|error| fail(1, format!("jj workspace list returned invalid JSON: {error}"))));
+            match name {
+                Ok(name) => {
+                    moved.insert(name, folder);
+                }
+                Err(error) => eprintln!("branches: cannot identify the workspace in {}: {error}", folder.display()),
             }
         }
     }
