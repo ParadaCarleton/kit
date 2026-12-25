@@ -346,6 +346,21 @@ def test_a_workspace_replaced_during_the_run_stays(repository: Repository) -> No
     assert workspace.is_dir() and "done" in r.jj("workspace", "list")
 
 
+def test_prune_keeps_swapped_workspace_folders_even_with_the_same_head(repository: Repository) -> None:
+    r = repository
+    left = r.workspace("left", work="work")
+    right = r.workspace("right")
+    r.jj("edit", "left@", at=right)
+    assert r.commit("left@") == r.commit("right@")
+    r.pull_requests({"left": "CLOSED"})
+    temporary = left.rename(r.path("temporary"))
+    right.rename(left)
+    temporary.rename(right)
+    assert r.statuses("--prune") == {"left": "closed, kept", "right": "closed, kept"}
+    assert left.is_dir() and right.is_dir()
+    assert all(name in r.jj("workspace", "list") for name in ("left", "right"))
+
+
 def test_a_landed_workspace_that_edits_mains_own_commit_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("in-place", work="work")

@@ -16,7 +16,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,12 +143,11 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
             continue;
         };
         if store == main_store {
-            let name = jj(&folder, &["workspace", "list", "-T", r#"if(self.current_workspace(), json(name) ++ "\n")"#])
-                .and_then(|name| serde_json::from_str::<String>(&name).map_err(|error| fail(1, format!("jj workspace list returned invalid JSON: {error}"))));
-            match name {
-                Ok(name) => {
-                    moved.entry(name).or_default().push(folder);
+            match current_workspace(&folder) {
+                Ok(Some(workspace)) => {
+                    moved.entry(workspace.name).or_default().push(folder);
                 }
+                Ok(None) => eprintln!("branches: the workspace in {} has no registered name", folder.display()),
                 Err(error) => eprintln!("branches: cannot identify the workspace in {}: {error}", folder.display()),
             }
         }
@@ -240,11 +238,23 @@ struct Workspace {
     head: String,
 }
 
+const WORKSPACE_RECORD: &str = r#"json({"name" => name, "root" => root, "head" => target.commit_id()}) ++ "\n""#;
+
+fn parse_workspace(line: &str) -> Outcome<Workspace> {
+    serde_json::from_str(line).map_err(|error| refuse(format_args!("jj workspace list: {error}")))
+}
+
+/// Read the workspace identity from the folder's own jj metadata.
+fn current_workspace(folder: &Path) -> Outcome<Option<Workspace>> {
+    let template = format!("if(self.current_workspace(), {WORKSPACE_RECORD})");
+    let line = jj(folder, &["workspace", "list", "-T", &template])?;
+    if line.is_empty() { Ok(None) } else { parse_workspace(&line).map(Some) }
+}
+
 /// Read workspace names and paths without interpreting tabs or newlines as delimiters.
 fn workspaces(root: &Path) -> Outcome<Vec<Workspace>> {
-    let template = r#"json({"name" => name, "root" => root, "head" => target.commit_id()}) ++ "\n""#;
-    let listing = jj(root, &["workspace", "list", "-T", template])?;
-    listing.lines().map(|line| serde_json::from_str(line).map_err(|error| refuse(format_args!("jj workspace list: {error}")))).collect()
+    let listing = jj(root, &["workspace", "list", "-T", WORKSPACE_RECORD])?;
+    listing.lines().map(parse_workspace).collect()
 }
 
 struct Commit {
@@ -630,11 +640,10 @@ impl Pruner<'_> {
         if !matches!(Path::new(name).components().next(), Some(Component::Normal(component)) if component == name) {
             return Ok(false);
         }
-        let registered = read_in(self.root, &["jj", "--ignore-working-copy", "workspace", "root", "--name", name])?;
-        if registered.strip_suffix(b"\n").unwrap_or(&registered) != directory.as_os_str().as_bytes() || directory.canonicalize()? != directory {
+        if directory.canonicalize()? != directory || !directory.join(".jj/repo").is_file() || store(directory)? != self.root.join(".jj/repo").canonicalize()? {
             return Ok(false);
         }
-        Ok(directory.join(".jj/repo").is_file() && store(directory)? == self.root.join(".jj/repo").canonicalize()?)
+        Ok(current_workspace(directory)?.is_some_and(|workspace| workspace.name == name && workspace.root.as_deref() == Some(directory)))
     }
 
     /// Recheck a landed or closed workspace before pruning.
