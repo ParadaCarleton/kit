@@ -183,6 +183,27 @@ def test_a_kept_workspace_says_how_many_files_it_holds(repository: Repository) -
     assert re.search(r"kept done: untracked build/(one|two|three) and 2 more\n", repository.run("--prune").stderr)
 
 
+def test_a_prune_preserves_a_different_repository_at_the_conventional_path(repository: Repository) -> None:
+    r = repository
+    registered = r.root.parent / "other-location"
+    r.jj("workspace", "add", "--name", "done", "-r", "main", str(registered))
+    (registered / "done.txt").write_text("work\n")
+    r.jj("commit", "-m", "work", at=registered)
+    r.pull_requests({"done": "CLOSED"})
+    stale = r.path("done")
+    stale.mkdir()
+    r.jj("git", "init", at=stale)
+    (stale / "private.txt").write_text("work from a different repository\n")
+    r.jj("commit", "-m", "private work", at=stale)
+
+    result = r.run("--prune")
+    assert result.returncode == 0, result.stderr
+    assert "does not match the registered workspace" in result.stderr
+    assert "| closed, kept |" in result.stdout
+    assert registered.is_dir() and "done" in r.jj("workspace", "list")
+    assert (stale / "private.txt").read_text() == "work from a different repository\n"
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 folder")
 def test_a_folder_it_cannot_read_stops_the_prune(repository: Repository) -> None:
     workspace = repository.workspace("done", work="work")

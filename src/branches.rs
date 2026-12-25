@@ -15,7 +15,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -531,6 +532,24 @@ struct Pruner<'a> {
 }
 
 impl Pruner<'_> {
+    /// Confirm the registered workspace, its directory and its repository store before deleting files.
+    fn owns_directory(&self, name: &str, directory: &Path) -> Outcome<bool> {
+        if !matches!(Path::new(name).components().next(), Some(Component::Normal(component)) if component == name) {
+            return Ok(false);
+        }
+        let registered = read_in(self.root, &["jj", "--ignore-working-copy", "workspace", "root", "--name", name])?;
+        if registered.strip_suffix(b"\n").unwrap_or(&registered) != directory.as_os_str().as_bytes() || directory.canonicalize()? != directory {
+            return Ok(false);
+        }
+        let metadata = directory.join(".jj");
+        let pointer = metadata.join("repo");
+        if !pointer.is_file() {
+            return Ok(false);
+        }
+        let store = metadata.join(fs::read_to_string(pointer)?.trim()).canonicalize()?;
+        Ok(store == self.root.join(".jj/repo").canonicalize()?)
+    }
+
     /// Read the status of a landed or closed row again, since the branch may have gained a commit, then prune its workspace
     /// right after the check or say on stderr what it must keep.
     fn prune(&self, row: &Row) -> Outcome<(Status, Pruning)> {
@@ -548,13 +567,21 @@ impl Pruner<'_> {
         if !status.state.prunable() || !workspace.is_dir() {
             return Ok((status, Pruning::Untouched));
         }
+        if !self.owns_directory(&row.name, &workspace)? {
+            eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
+            return Ok((status, Pruning::Kept));
+        }
         let mut reason = keep_reason(&workspace, self.root)?;
         let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
         if reason.is_none() {
-            reason = keep_reason(&workspace, self.root)?; // it may have gained work while this thread waited
+            reason = if self.owns_directory(&row.name, &workspace)? {
+                keep_reason(&workspace, self.root)?
+            } else {
+                Some("the registered workspace changed directories".to_owned())
+            };
         }
         if let Some(reason) = reason {
             eprintln!("kept {}: {reason}", row.name);
