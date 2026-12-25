@@ -43,7 +43,6 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(REJECTED|MEASURE
 
 /// Each thread waits on its own jj process.
 const THREADS: usize = 8;
-const PULL_REQUEST_FIELDS: &str = "headRefOid,baseRefName,number,state";
 
 fn refuse(message: impl fmt::Display) -> Failure {
     fail(1, format!("branches: {message}"))
@@ -146,7 +145,7 @@ fn by_head(mut listing: Vec<PullRequest>) -> HashMap<String, PullRequest> {
 /// Load the repository's GitHub PRs. Report lookup failures and use local history when GitHub is unavailable.
 fn pull_requests(root: &Path) -> Outcome<HashMap<String, PullRequest>> {
     let mut command = Command::new("gh");
-    command.args(["pr", "list", "--state", "all", "--limit", "5000", "--json", PULL_REQUEST_FIELDS]).current_dir(root);
+    command.args(["pr", "list", "--state", "all", "--limit", "5000", "--json", "headRefOid,baseRefName,number,state"]).current_dir(root);
     let reason = match command.output() {
         Ok(done) if done.status.success() => return serde_json::from_slice(&done.stdout).map(by_head).map_err(|error| refuse(format_args!("gh pr list: {error}"))),
         Ok(done) if done.stderr.is_empty() => format!("gh {}", done.status),
@@ -502,7 +501,7 @@ fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     }
 }
 
-/// Allow known caches, links, and byte copies of files stored directly in the main checkout.
+/// Allow known caches, links, and byte copies of the main checkout's files. A main-checkout link into the workspace holds no second copy.
 fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     let cached = path.parent().is_some_and(|folder| folder.iter().any(|part| CACHES.iter().any(|cache| part == *cache)));
     let (copy, original) = (workspace.join(path), root.join(path));
@@ -510,7 +509,7 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     if cached || DISPOSABLE.iter().any(|prefix| name.starts_with(prefix)) || copy.is_symlink() {
         return Ok(true);
     }
-    Ok(original.is_file() && copy.is_file() && original.canonicalize()? == original && same_bytes(&copy, &original)?)
+    Ok(original.is_file() && copy.is_file() && original.canonicalize()? != copy.canonicalize()? && same_bytes(&copy, &original)?)
 }
 
 /// Check the classified commit and preserve any new edits or untracked files.
@@ -554,19 +553,6 @@ struct Pruner<'a> {
 }
 
 impl Pruner<'_> {
-    /// Preserve a closed branch if GitHub can no longer confirm its closure at this commit.
-    fn closed_reason(&self, commit: &str) -> Option<String> {
-        let request = &self.pull_requests[commit];
-        let number = request.number.to_string();
-        let refreshed = read_in(self.root, &["gh", "pr", "view", &number, "--json", PULL_REQUEST_FIELDS])
-            .and_then(|bytes| serde_json::from_slice::<PullRequest>(&bytes).map_err(|error| refuse(format_args!("gh pr view {number}: {error}"))));
-        match refreshed {
-            Ok(current) if current.head_ref_oid == commit && current.state == PullRequestState::Closed => None,
-            Ok(_) => Some(format!("PR {number} changed since classification")),
-            Err(failure) => Some(format!("could not recheck PR {number}: {failure}")),
-        }
-    }
-
     /// Confirm the registered workspace, its directory and its repository store before deleting files.
     fn owns_directory(&self, name: &str, directory: &Path) -> Outcome<bool> {
         if !matches!(Path::new(name).components().next(), Some(Component::Normal(component)) if component == name) {
@@ -606,26 +592,17 @@ impl Pruner<'_> {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
             return Ok((status, Pruning::Kept));
         }
-        if !row.describes(&workspace)? {
-            eprintln!("kept {}: its ledger row predates the workspace", row.name);
-            return Ok((status, Pruning::Kept));
-        }
         let expected = &history.commits[history.heads[&row.name]].id;
         let mut reason = keep_reason(&workspace, self.root, expected)?;
         let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
-        if reason.is_none() && status.state == State::Closed {
-            reason = self.closed_reason(&status.commit);
-        }
         if reason.is_none() {
-            reason = if !self.owns_directory(&row.name, &workspace)? {
-                Some("the registered workspace changed directories".to_owned())
-            } else if !row.describes(&workspace)? {
-                Some("its ledger row predates the workspace".to_owned())
-            } else {
+            reason = if self.owns_directory(&row.name, &workspace)? {
                 keep_reason(&workspace, self.root, expected)?
+            } else {
+                Some("the registered workspace changed directories".to_owned())
             };
         }
         if let Some(reason) = reason {

@@ -54,15 +54,7 @@ class Repository:
         """Let `gh` list a PR to main at the head of each workspace, in this state."""
         listing = [{"headRefOid": self.commit(f'"{name}"@-'), "baseRefName": "main", "number": number, "state": state} for number, (name, state) in enumerate(states.items())]
         (self.tools / "listing.json").write_text(json.dumps(listing))
-        for request in listing:
-            (self.tools / f"pr-{request['number']}.json").write_text(json.dumps(request))
-        (self.tools / "gh").write_text(
-            '#!/bin/sh\n'
-            'case "$2" in\n'
-            '    view) exec cat "$(dirname "$0")/pr-$3.json" ;;\n'
-            '    list) exec cat "$(dirname "$0")/listing.json" ;;\n'
-            'esac\n'
-        )
+        (self.tools / "gh").write_text(f"#!/bin/sh\ncat {self.tools}/listing.json\n")
         (self.tools / "gh").chmod(0o755)
 
     def run(self, *options: str, at: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -246,21 +238,6 @@ def test_a_prune_preserves_work_committed_after_classification(repository: Repos
     assert (workspace / "new-work.txt").read_text() == "new work\n"
 
 
-def test_a_prune_preserves_a_reopened_pull_request(repository: Repository) -> None:
-    r = repository
-    workspace = r.workspace("done", work="work")
-    r.pull_requests({"done": "CLOSED"})
-    view = r.tools / "pr-0.json"
-    request = json.loads(view.read_text())
-    request["state"] = "OPEN"
-    view.write_text(json.dumps(request))
-
-    done = r.run("--prune")
-    assert done.returncode == 0, done.stderr
-    assert "kept done: PR 0 changed since classification" in done.stderr
-    assert workspace.is_dir() and "done" in r.jj("workspace", "list")
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 folder")
 def test_a_folder_it_cannot_read_stops_the_prune(repository: Repository) -> None:
     workspace = repository.workspace("done", work="work")
@@ -308,24 +285,6 @@ def test_an_unlogged_workspace_name_can_contain_a_quote(repository: Repository) 
     repository.workspace(name)
     assert repository.statuses("--prune") == {name: "empty"}
     assert repository.logged()[0][0] == name
-
-
-def test_a_prune_rechecks_the_workspace_creation_time_against_its_row(repository: Repository) -> None:
-    r = repository
-    workspace = r.workspace("done", work="old workspace")
-    r.pull_requests({"done": "CLOSED"})
-    r.env["RACING_POINTER"] = str(workspace / ".jj/repo")
-    gh = r.tools / "gh"
-    gh.write_text(gh.read_text().replace(
-        "#!/bin/sh\n",
-        '#!/bin/sh\nif [ "$2" = list ]; then touch -m -d 2100-01-01 "$RACING_POINTER" || exit; fi\n',
-        1,
-    ))
-
-    result = r.run("--prune")
-    assert result.returncode == 0, result.stderr
-    assert "kept done: its ledger row predates the workspace" in result.stderr
-    assert workspace.is_dir() and "done" in r.jj("workspace", "list")
 
 
 def test_a_landed_workspace_that_edits_mains_own_commit_stays(repository: Repository) -> None:
