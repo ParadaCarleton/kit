@@ -68,27 +68,85 @@ impl Row {
         Ok(Row { name: name.into(), created: created.into(), owner: owner.into(), base: base.into(), purpose: purpose.into() })
     }
 
-    /// Whether this row was written after `workspace` was made. A date-only stamp (older rows) counts as the end of its day.
-    fn describes(&self, workspace: &Path) -> Outcome<bool> {
+    /// Whether this row was written after `workspace` was made; None without its folder. A date-only stamp (older rows) counts
+    /// as the end of its day.
+    fn describes(&self, workspace: &Path) -> Outcome<Option<bool>> {
         let written = if self.created.contains('T') {
             self.created.parse::<civil::DateTime>()
         } else {
             self.created.parse::<civil::Date>().and_then(|day| day.checked_add(1.day())).map(|day| day.at(0, 0, 0, 0))
         };
         let written = written.map_err(|error| refuse(format_args!("branches.tsv: the date of {}: {error}", self.name)))?;
-        Ok(written >= made(&self.name, workspace)?)
+        Ok(made(workspace)?.map(|made| written >= made))
     }
 }
 
 /// When `jj workspace add` made `workspace`, to the second: the modification time of the `.jj/repo` pointer it writes once.
-fn made(name: &str, workspace: &Path) -> Outcome<civil::DateTime> {
+fn made(workspace: &Path) -> Outcome<Option<civil::DateTime>> {
     use std::os::unix::fs::MetadataExt;
-    let pointer = workspace.join(".jj/repo");
-    let Some(written) = fs::metadata(&pointer).ok().filter(fs::Metadata::is_file) else {
-        return Err(refuse(format_args!("workspace {name} has no {}: run `jj workspace forget {name}`", pointer.display())));
-    };
+    let Some(written) = fs::metadata(workspace.join(".jj/repo")).ok().filter(fs::Metadata::is_file) else { return Ok(None) };
     let moment = jiff::Timestamp::from_second(written.mtime()).map_err(refuse)?;
-    Ok(TimeZone::system().to_datetime(moment))
+    Ok(Some(TimeZone::system().to_datetime(moment)))
+}
+
+/// The repository that the `.jj/repo` pointer of the workspace in `directory` names. The pointer is relative: after a move to
+/// another depth it names nothing, or the pointer of another workspace.
+fn store(directory: &Path) -> io::Result<PathBuf> {
+    let metadata = directory.join(".jj");
+    let store = metadata.join(fs::read_to_string(metadata.join("repo"))?.trim()).canonicalize()?;
+    if store.is_dir() { Ok(store) } else { Err(io::ErrorKind::NotADirectory.into()) }
+}
+
+/// Collect the workspace folders in the `.worktrees` of `checkout` and, nested, in theirs.
+fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
+    let folder = checkout.join(".worktrees");
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            worktrees(&entry.path(), found)?;
+            if entry.path().join(".jj/repo").is_file() {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Report each workspace without a folder at the path that jj records. jj keeps the old path of a folder that someone moves,
+/// so a missing folder does not show that the workspace is unused.
+fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
+    let has_folder = |path: &Path| path.join(".jj/repo").exists();
+    let missing: Vec<(&str, &Path)> = workspaces.iter().filter_map(|workspace| Some((workspace.name.as_str(), workspace.root.as_deref()?))).filter(|(_, path)| !has_folder(path)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut folders = Vec::new();
+    worktrees(root, &mut folders)?;
+    folders.retain(|folder| !workspaces.iter().any(|workspace| workspace.root.as_ref() == Some(folder)));
+    let mut moved: HashMap<String, PathBuf> = HashMap::new();
+    for folder in folders {
+        let Ok(store) = store(&folder) else {
+            eprintln!("branches: jj cannot open the workspace in {}, whose `.jj/repo` names no repository: it can be one that has no folder", folder.display());
+            continue;
+        };
+        if store == root.join(".jj/repo").canonicalize()? {
+            let names = jj(&folder, &["workspace", "list", "-T", r#"if(target.current_working_copy(), json(name) ++ "\n")"#])?;
+            for name in names.lines() {
+                moved.insert(serde_json::from_str(name).map_err(|error| refuse(format_args!("jj workspace list: {error}")))?, folder.clone());
+            }
+        }
+    }
+    for (name, recorded) in missing {
+        let recorded = recorded.display();
+        match moved.get(name) {
+            Some(folder) => eprintln!("branches: workspace {name} is in {}, but jj records {recorded}: move the folder back, or link the old path to it", folder.display()),
+            None => eprintln!("branches: workspace {name} has no folder at {recorded}: if that folder was deleted, run `jj workspace forget {name}`"),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
@@ -546,13 +604,7 @@ impl Pruner<'_> {
         if registered.strip_suffix(b"\n").unwrap_or(&registered) != directory.as_os_str().as_bytes() || directory.canonicalize()? != directory {
             return Ok(false);
         }
-        let metadata = directory.join(".jj");
-        let pointer = metadata.join("repo");
-        if !pointer.is_file() {
-            return Ok(false);
-        }
-        let store = metadata.join(fs::read_to_string(pointer)?.trim()).canonicalize()?;
-        Ok(store == self.root.join(".jj/repo").canonicalize()?)
+        Ok(directory.join(".jj/repo").is_file() && store(directory)? == self.root.join(".jj/repo").canonicalize()?)
     }
 
     /// Recheck a landed or closed workspace before pruning.
@@ -576,7 +628,7 @@ impl Pruner<'_> {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
             return Ok((status, Pruning::Kept));
         }
-        if !row.describes(&workspace)? {
+        if row.describes(&workspace)? != Some(true) {
             eprintln!("kept {}: its row in branches.tsv is older than the workspace", row.name);
             return Ok((status, Pruning::Kept));
         }
@@ -606,15 +658,15 @@ impl Pruner<'_> {
 }
 
 /// A row for each workspace that `rows` lacks.
-fn unlogged(root: &Path, rows: &[Row]) -> Outcome<Vec<Row>> {
+fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Vec<Row>> {
     let latest: HashMap<&str, &Row> = rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let mut pending = Vec::new();
-    for workspace in workspaces(root)?.into_iter().filter(|workspace| workspace.name != "default") {
+    for workspace in workspaces.into_iter().filter(|workspace| workspace.name != "default") {
         if workspace.name.contains(['\t', '\r', '\n']) {
             return Err(refuse(format_args!("workspace name {:?} cannot be recorded in branches.tsv", workspace.name)));
         }
         let recorded = match (latest.get(workspace.name.as_str()), &workspace.root) {
-            (Some(row), Some(path)) => row.describes(path)?,
+            (Some(row), Some(path)) => row.describes(path)?.unwrap_or(true),
             _ => false,
         };
         if !recorded {
@@ -633,7 +685,9 @@ fn list(open: bool, prune: bool) -> Outcome {
     let root = main_checkout(&std::env::current_dir()?)?;
     let log = root.join("branches.tsv"); // a checkout without one has only unlogged workspaces
     let mut rows: Vec<Row> = if log.exists() { fs::read_to_string(&log)?.lines().map(Row::parse).collect::<Outcome<_>>()? } else { Vec::new() };
-    let adopted = unlogged(&root, &rows)?;
+    let workspaces = workspaces(&root)?;
+    report_missing_folders(&root, &workspaces)?;
+    let adopted = unlogged(&root, workspaces, &rows)?;
     if prune && !adopted.is_empty() {
         let lines: Vec<String> = adopted.iter().map(|row| [&row.name, &row.created, &row.owner, &row.base, &row.purpose].map(String::as_str).join("\t") + "\n").collect();
         OpenOptions::new().append(true).create(true).open(&log)?.write_all(lines.concat().as_bytes())?;

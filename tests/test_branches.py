@@ -240,6 +240,41 @@ def test_an_unlogged_workspace_name_can_contain_a_quote(repository: Repository) 
     assert repository.logged()[0][0] == name
 
 
+@pytest.mark.parametrize("logged", [False, True])
+@pytest.mark.parametrize("state", ["OPEN", "MERGED"])
+def test_a_missing_folder_hides_no_branch_and_keeps_its_workspace(repository: Repository, logged: bool, state: str) -> None:
+    """Regression: one renamed folder stopped the whole list, and the advice was to forget a workspace in use."""
+    r = repository
+    names = ["renamed", "deeper", "deleted", "other", "nested"]
+    folders = {name: r.workspace(name, work=name) for name in names[:-1]}
+    folders["nested"] = folders["renamed"] / ".worktrees/nested"
+    folders["nested"].parent.mkdir()
+    r.jj("workspace", "add", "--name", "nested", "-r", '"other"@-', str(folders["nested"]))
+    r.pull_requests({"renamed": state, "deeper": state, "deleted": state, "other": "OPEN"})
+    if logged:
+        (r.root / "branches.tsv").write_text("".join(f"{name}\t2099-01-01T00:00:00\towner\t{r.base}\tpurpose\n" for name in names))
+    moved = {"renamed": r.path("new-name"), "nested": r.path("new-name") / ".worktrees/nested"}
+    folders["renamed"].rename(moved["renamed"])
+    deeper = folders["other"] / ".worktrees/deeper"
+    deeper.parent.mkdir()
+    folders["deeper"].rename(deeper)
+    shutil.rmtree(folders["deleted"])
+    status = {"OPEN": "active", "MERGED": "landed"}[state]
+    for options in ((), ("--prune",)):
+        done = r.run(*options)
+        assert done.returncode == 0, done.stderr
+        assert r.statuses(*options) == {"renamed": status, "deeper": status, "deleted": status, "other": "active", "nested": "active"}
+        assert set(done.stderr.splitlines()) == {
+            *(f"branches: workspace {name} is in {folder}, but jj records {folders[name]}: move the folder back, or link the old path to it" for name, folder in moved.items()),
+            *(f"branches: workspace {name} has no folder at {folders[name]}: if that folder was deleted, run `jj workspace forget {name}`" for name in ("deeper", "deleted")),
+            f"branches: jj cannot open the workspace in {deeper}, whose `.jj/repo` names no repository: it can be one that has no folder",
+        }
+        assert (moved["renamed"] / "renamed.txt").exists() and (deeper / "deeper.txt").exists() and moved["nested"].is_dir()
+        assert all(name in r.jj("workspace", "list") for name in names)
+    folders["renamed"].symlink_to(moved["renamed"])
+    assert not any(f"workspace {name}" in r.run().stderr for name in moved)
+
+
 def test_a_workspace_replaced_during_the_run_stays(repository: Repository) -> None:
     r = repository
     workspace = r.workspace("done", work="work")

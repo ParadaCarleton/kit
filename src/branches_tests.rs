@@ -94,8 +94,8 @@ fn a_date_without_a_time_counts_as_the_end_of_its_day() {
     let workspace = tempfile::TempDir::new().unwrap();
     fs::create_dir(workspace.path().join(".jj")).unwrap();
     fs::write(workspace.path().join(".jj/repo"), "../../repo").unwrap();
-    let today = made("feat", workspace.path()).unwrap();
-    let stamped = |created: String| Row::parse(&format!("feat\t{created}\towner\tbase\tpurpose")).unwrap().describes(workspace.path()).unwrap();
+    let today = made(workspace.path()).unwrap().unwrap();
+    let stamped = |created: String| Row::parse(&format!("feat\t{created}\towner\tbase\tpurpose")).unwrap().describes(workspace.path()).unwrap().unwrap();
     assert!(stamped(today.date().to_string()));
     assert!(!stamped(today.date().yesterday().unwrap().to_string()));
     assert!(stamped(today.to_string()));
