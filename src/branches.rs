@@ -598,7 +598,7 @@ impl Pruner<'_> {
         }
         let expected = &history.commits[history.heads[&row.name]].id;
         let mut reason = keep_reason(&workspace, self.root, expected)?;
-        let forgetting = self.forget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let forgetting = self.forget.lock().expect("no other prune panicked");
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
