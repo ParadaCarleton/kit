@@ -501,7 +501,7 @@ fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     }
 }
 
-/// Allow known caches, links, and byte copies of the main checkout's files. A main-checkout link into the workspace holds no second copy.
+/// Allow known caches, links, and byte copies of the main checkout's files. A main-checkout link into a workspace holds no second copy.
 fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     let cached = path.parent().is_some_and(|folder| folder.iter().any(|part| CACHES.iter().any(|cache| part == *cache)));
     let (copy, original) = (workspace.join(path), root.join(path));
@@ -509,7 +509,7 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     if cached || DISPOSABLE.iter().any(|prefix| name.starts_with(prefix)) || copy.is_symlink() {
         return Ok(true);
     }
-    Ok(original.is_file() && copy.is_file() && original.canonicalize()? != copy.canonicalize()? && same_bytes(&copy, &original)?)
+    Ok(original.is_file() && copy.is_file() && !original.canonicalize()?.starts_with(root.join(".worktrees").canonicalize()?) && same_bytes(&copy, &original)?)
 }
 
 /// Check the classified commit and preserve any new edits or untracked files.
@@ -590,6 +590,10 @@ impl Pruner<'_> {
         }
         if !self.owns_directory(&row.name, &workspace)? {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
+            return Ok((status, Pruning::Kept));
+        }
+        if !row.describes(&workspace)? {
+            eprintln!("kept {}: its row in branches.tsv is older than the workspace", row.name);
             return Ok((status, Pruning::Kept));
         }
         let expected = &history.commits[history.heads[&row.name]].id;

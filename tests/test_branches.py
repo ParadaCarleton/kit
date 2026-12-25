@@ -131,6 +131,20 @@ def only_copy_linked_from_main(repository: Repository, workspace: Path) -> None:
     (repository.root / "build").symlink_to(workspace / "build")
 
 
+def equal_files_linked_from_main(repository: Repository, workspace: Path) -> None:
+    (repository.root / "build").mkdir()
+    for name, other in (("one", "two"), ("two", "one")):
+        write(f"build/{name}")(repository, workspace)
+        (repository.root / "build" / name).symlink_to(workspace / "build" / other)
+
+
+def copy_of_a_linked_data_disk(repository: Repository, workspace: Path) -> None:
+    disk = repository.root.parent / "disk"
+    write("output.txt")(repository, disk)
+    (repository.root / "build").symlink_to(disk)
+    write("build/output.txt")(repository, workspace)
+
+
 def file_too_large_to_snapshot(repository: Repository, workspace: Path) -> None:
     repository.settings.write_text("snapshot.max-new-file-size = 64\n")
     (workspace / "large.txt").write_text("over the size limit\n" * 8)
@@ -154,6 +168,8 @@ LEFTOVERS: dict[str, tuple[Callable[[Repository, Path], None], str | None]] = {
     "no git folder": (no_git_folder, None),
     "an edited copy": (copy_of_main("an edited copy\n"), "untracked build/output.txt"),
     "the only copy reached through a main-checkout link": (only_copy_linked_from_main, "untracked build/output.txt"),
+    "equal files that main links to": (equal_files_linked_from_main, "untracked build/one and 1 more"),
+    "a copy of a file behind a link of main": (copy_of_a_linked_data_disk, None),
     "an ignored note": (write("build/notes.txt"), "untracked build/notes.txt"),
     "a note where a link belongs": (write(".claude/chats/notes.md"), "untracked .claude/chats/notes.md"),
     "a nested workspace's file": (write(".worktrees/inner/work.txt"), "untracked .worktrees/inner/work.txt"),
@@ -285,6 +301,16 @@ def test_an_unlogged_workspace_name_can_contain_a_quote(repository: Repository) 
     repository.workspace(name)
     assert repository.statuses("--prune") == {name: "empty"}
     assert repository.logged()[0][0] == name
+
+
+def test_a_workspace_replaced_during_the_run_stays(repository: Repository) -> None:
+    r = repository
+    workspace = r.workspace("done", work="work")
+    r.pull_requests({"done": "CLOSED"})
+    gh = (r.tools / "gh").read_text()
+    (r.tools / "gh").write_text(gh.replace("#!/bin/sh\n", f"#!/bin/sh\ntouch -m -d 2100-01-01 '{workspace}/.jj/repo'\n"))
+    assert "kept done: its row in branches.tsv is older than the workspace\n" in r.run("--prune").stderr
+    assert workspace.is_dir() and "done" in r.jj("workspace", "list")
 
 
 def test_a_landed_workspace_that_edits_mains_own_commit_stays(repository: Repository) -> None:
