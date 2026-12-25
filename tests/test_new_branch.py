@@ -1,0 +1,105 @@
+"""Tests for `new_branch` against real jj repositories."""
+
+import os
+from pathlib import Path
+
+import pytest
+from conftest import Repository
+
+ROW = ("--owner", "tester", "--purpose", "a purpose")
+
+
+def made(repository: Repository, *words: str, at: Path | None = None) -> Path:
+    done = repository.tool("new_branch", *words, at=at)
+    assert done.returncode == 0, done.stderr
+    return Path(done.stdout.splitlines()[-1])
+
+
+def workspaces(repository: Repository) -> set[str]:
+    return set(repository.jj("workspace", "list", "-T", 'name ++ "\\n"').splitlines())
+
+
+def files(folder: Path) -> dict[str, tuple[str, bool]]:
+    """The text and the executable bit of each file, without the version control folders."""
+    paths = [path for path in folder.rglob("*") if path.is_file() and not {".jj", ".git"} & set(path.relative_to(folder).parts)]
+    return {str(path.relative_to(folder)): (path.read_text(), os.access(path, os.X_OK)) for path in paths}
+
+
+def test_a_branch_starts_from_the_commit_and_never_from_an_edit(repository: Repository) -> None:
+    r = repository
+    names = ("current.txt", "stale.txt", "missing.txt", "with space.txt", "mode.sh", "new\nline.txt", '"quoted.txt', "folder/deep.txt")
+    (r.root / "folder").mkdir()
+    for name in names:
+        (r.root / name).write_text(f"{name} at the commit\n")
+    r.jj("commit", "-m", "files")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    os.utime(r.root / "current.txt", (1_700_000_000, 1_700_000_000))
+    (r.root / "stale.txt").write_text("edited after the commit\n")
+    (r.root / "missing.txt").unlink()
+    (r.root / "mode.sh").chmod(0o755)
+    (r.root / "untracked.txt").write_text("never committed\n")
+    workspace = made(r, "feature", *ROW)
+    assert workspace == r.path("feature")
+    assert files(workspace) == {name: (f"{name} at the commit\n", False) for name in names} | {".gitignore": ((r.root / ".gitignore").read_text(), False)}
+    assert (workspace / "current.txt").stat().st_mtime == 1_700_000_000, "a matching file is a copy"
+    assert r.jj("diff", "--summary", at=workspace) == "" and (workspace / ".scratch").is_dir()
+    [[name, created, owner, base, purpose]] = r.logged()
+    assert (name, owner, base, purpose) == ("feature", "tester", r.commit("main")[:12], "a purpose") and "T" in created
+    assert r.statuses() == {"feature": "empty"}
+
+
+def test_a_failed_copy_falls_back_to_a_checkout(repository: Repository) -> None:
+    (repository.tools / "cp").write_text("#!/bin/sh\nexit 1\n")
+    (repository.tools / "cp").chmod(0o755)
+    done = repository.tool("new_branch", "feature", *ROW)
+    assert done.returncode == 0 and "checking out files through jj" in done.stderr
+    assert (repository.path("feature") / ".gitignore").is_file()
+
+
+def test_an_experiment_lies_inside_its_work_and_gets_no_row(repository: Repository) -> None:
+    r = repository
+    work = made(r, "work", *ROW)
+    logged = r.logged()
+    (work / "edit.txt").write_text("an edit that no jj command has seen\n")
+    trial = made(r, "trial", "--inside", "work", "--rev", "@")
+    assert trial == work / ".worktrees/trial"
+    assert (trial / "edit.txt").read_text() == "an edit that no jj command has seen\n"
+    deeper = made(r, "deeper", "--inside", "trial", "--rev", "work@", at=trial)
+    assert deeper == trial / ".worktrees/deeper"
+    assert r.logged() == logged and workspaces(r) == {"default", "work", "trial", "deeper"}
+
+
+REFUSED = {
+    "a name in use": (("work", *ROW), "a workspace work exists"),
+    "a name in the log": (("taken", *ROW), "already logs a branch taken"),
+    "a folder in the way": (("folder", *ROW), "exists"),
+    "a revset of two commits": (("other", *ROW, "--rev", "main | work@"), "names 2 commits"),
+    "an unknown revision": (("other", *ROW, "--rev", "nonsense"), "Revision `nonsense` doesn't exist"),
+    "an empty revision": (("other", "--inside", "work", "--rev", ""), ""),
+    "no row and no work": (("other",), "--owner"),
+    "no purpose": (("other", "--owner", "tester"), "--purpose"),
+    "a purpose of two lines": (("other", "--owner", "tester", "--purpose", "one\ntwo"), "one line without tabs"),
+    "a purpose with a tab": (("other", "--owner", "tester", "--purpose", "one\ttwo"), "one line without tabs"),
+    "an unknown work": (("other", "--inside", "missing", "--rev", "@"), "no workspace missing"),
+    "the main checkout as work": (("other", "--inside", "default", "--rev", "@"), "names the main checkout"),
+    "an experiment without a commit": (("other", "--inside", "work"), "--rev"),
+    "an experiment with a row": (("other", "--inside", "work", "--rev", "@", *ROW), "cannot be used with"),
+    "a source that is a file": (("other", *ROW, "--from", ".gitignore"), "is not a directory"),
+    "a name with a folder": (("work/other", *ROW), "NAME takes letters"),
+    "a name with a space": (("two words", *ROW), "NAME takes letters"),
+    "a name that climbs": (("../other", *ROW), "NAME takes letters"),
+}
+
+
+@pytest.mark.parametrize("case", REFUSED)
+def test_a_refused_call_makes_nothing(repository: Repository, case: str) -> None:
+    words, reason = REFUSED[case]
+    r = repository
+    made(r, "work", *ROW)
+    r.path("folder").mkdir()
+    with (r.root / "branches.tsv").open("a") as log:
+        log.write(f"taken\t2026-10-29\ttester\t{r.base}\tan earlier branch\n")
+    before = r.logged(), workspaces(r), {str(path) for path in (r.root / ".worktrees").glob("**/other")}
+    done = r.tool("new_branch", *words)
+    assert done.returncode != 0 and done.stdout == "" and reason in done.stderr, done.stderr
+    assert (r.logged(), workspaces(r), {str(path) for path in (r.root / ".worktrees").glob("**/other")}) == before

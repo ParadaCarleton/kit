@@ -6,6 +6,7 @@
 //!
 //! `--prune` forgets and deletes clean `landed` and `closed` workspaces.
 //! Preserve uncommitted edits and untracked files outside the disposable set.
+use crate::checkout::{jj, main_checkout, stamp};
 use crate::process::{Failure, Outcome, fail, read_in};
 use jiff::{ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
@@ -46,23 +47,6 @@ const THREADS: usize = 8;
 
 fn refuse(message: impl fmt::Display) -> Failure {
     fail(1, format!("branches: {message}"))
-}
-
-/// Run jj in `directory` without a snapshot of its working copy: one per call costs about 40 ms.
-fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {
-    Ok(String::from_utf8_lossy(&read_in(directory, &[&["jj", "--ignore-working-copy"], words].concat())?).trim().to_owned())
-}
-
-/// The main checkout of the repository around `start`: the directory whose `.jj/repo` is a directory.
-fn main_checkout(start: &Path) -> Outcome<PathBuf> {
-    let here = PathBuf::from(jj(start, &["root"])?);
-    let store = here.join(".jj");
-    let pointer = store.join("repo");
-    if pointer.is_dir() {
-        return Ok(here);
-    }
-    let repo = store.join(fs::read_to_string(&pointer)?.trim()).canonicalize()?;
-    repo.ancestors().nth(2).map(Path::to_owned).ok_or_else(|| refuse(format_args!("{} names no checkout", pointer.display())))
 }
 
 /// One line of `branches.tsv`.
@@ -637,7 +621,7 @@ fn unlogged(root: &Path, rows: &[Row]) -> Outcome<Vec<Row>> {
             pending.push(workspace);
         }
     }
-    let now = TimeZone::system().to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let now = stamp();
     pending.into_par_iter().map(|workspace| {
         let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(fork_point({} | main))", workspace.head), "-T", "commit_id"])?;
         Ok(Row { name: workspace.name, created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })

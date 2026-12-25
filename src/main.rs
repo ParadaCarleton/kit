@@ -1,10 +1,12 @@
 //! `kit`: the workflow tools of one laptop in one binary. A link named after a command runs that command, so
 //! `wait-until -i 60 -- CHECK` and `kit wait-until -i 60 -- CHECK` are the same call.
 mod branches;
+mod checkout;
 mod find_macdev;
 mod install;
 mod land_pr;
 mod main_commit;
+mod new_branch;
 mod process;
 mod review;
 mod transcripts;
@@ -51,6 +53,9 @@ enum Tool {
         #[arg(long)]
         prune: bool,
     },
+    /// Create a jj workspace for a branch and log it, or one for an experiment inside another workspace
+    #[command(name = "new_branch", after_help = new_branch::HELP)]
+    NewBranch(new_branch::Arguments),
     /// Install this binary as `~/.local/bin/kit`, with a link for each tool that sessions call by name
     Install,
     /// Commit the named Markdown files straight onto main and push them
@@ -92,6 +97,7 @@ fn main() -> ExitCode {
         Tool::Review { words } => review::main(&words),
         Tool::FindMacdev { connect } => find_macdev::main(connect),
         Tool::Branches { open, prune } => branches::main(open, prune),
+        Tool::NewBranch(arguments) => new_branch::main(&arguments),
         Tool::Install => install::main(),
         Tool::MainCommit { message, files } => main_commit::main(&message, &files),
         Tool::LandPr { pr, expect_head } => land_pr::main(&pr.to_string(), expect_head.as_deref()),
