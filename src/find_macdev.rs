@@ -15,9 +15,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The `known_hosts` name (`HostKeyAlias`) of the Mac's native macOS sshd.
+/// The Mac's native macOS sshd: its `known_hosts` name (`HostKeyAlias`), and the `Host` whose `HostName` in the ssh config is its mDNS name.
 const ALIAS: &str = "lima-dev";
-const MDNS_NAME: &str = "macbookpro16.local";
 const SCAN_WORKERS: usize = 64;
 const KEYSCAN_SECONDS: &str = "2";
 
@@ -49,8 +48,14 @@ fn local_subnets() -> Vec<u32> {
     addresses.filter(|address| !address.is_loopback()).map(subnet).collect()
 }
 
+/// The `HostName` in `ssh -G` output.
+fn host_name(settings: &str) -> Option<&str> {
+    settings.lines().find_map(|line| line.strip_prefix("hostname "))
+}
+
+/// The address of the name that the ssh config gives the Mac.
 fn mdns_address() -> Option<Ipv4Addr> {
-    output("getent", &["ahostsv4", MDNS_NAME]).split_whitespace().next()?.parse().ok()
+    output("getent", &["ahostsv4", host_name(&output("ssh", &["-G", ALIAS]))?]).split_whitespace().next()?.parse().ok()
 }
 
 /// Every address probed one by one, and each subnet scanned.
@@ -169,6 +174,12 @@ mod tests {
     fn a_key_is_read_from_both_tools_and_never_from_a_comment() {
         assert_eq!(key_of("# host ssh-ed25519 NO\nhost ssh-ed25519 KEY comment\n").as_deref(), Some("KEY"));
         assert_eq!(key_of("host ssh-rsa KEY\nhost ssh-ed25519\n"), None);
+    }
+
+    #[test]
+    fn the_name_comes_from_the_ssh_settings() {
+        assert_eq!(host_name("host alias\nuser me\nhostname box.example\nport 22\n"), Some("box.example"));
+        assert_eq!(host_name("host alias\ncanonicalizehostname false\n"), None);
     }
 
     #[test]
