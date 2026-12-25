@@ -40,26 +40,18 @@ fn command<S: AsRef<str>>(words: &[S]) -> Command {
     command
 }
 
-/// Name the executable and known subcommands. Keep argument values out of diagnostics.
+/// The program and its subcommand, such as `jj file show`. Argument values stay out: a commit message can be long or private.
 fn command_name<S: AsRef<str>>(words: &[S]) -> String {
-    let program = words[0].as_ref();
-    let mut args = words[1..].iter().map(AsRef::as_ref);
-    let verb = loop {
-        match (program, args.next()) {
-            ("jj", Some("--at-op")) => { let _ = args.next(); }
-            ("jj", Some("--ignore-working-copy" | "--quiet")) => {}
-            ("git", Some(option)) if option.starts_with("--git-dir=") => {}
-            (_, verb) => break verb,
+    let mut words = words.iter().map(AsRef::as_ref).peekable();
+    let mut name = vec![words.next().unwrap_or_default()];
+    while let Some(option) = words.next_if(|word| word.starts_with("--")) {
+        if option == "--at-op" {
+            words.next();
         }
-    };
-    match (program, verb, args.next()) {
-        ("jj", Some(group @ ("file" | "git" | "op" | "workspace")), Some(action @ ("fetch" | "import" | "list" | "log" | "push" | "remote" | "revert" | "root" | "show")))
-        | ("gh", Some(group @ ("pr" | "repo")), Some(action @ ("edit" | "view"))) => format!("{program} {group} {action}"),
-        ("jj", Some(action @ ("commit" | "describe" | "diff" | "evolog" | "log" | "new" | "rebase" | "resolve" | "squash")), _)
-        | ("git", Some(action @ ("fetch" | "ls-remote" | "merge-base" | "push" | "rev-parse" | "update-ref")), _)
-        | ("gh", Some(action @ "api"), _) => format!("{program} {action}"),
-        _ => program.escape_debug().to_string(),
     }
+    let plain = |word: &&str| word.starts_with(|first: char| first.is_ascii_lowercase()) && word.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'-'));
+    name.extend(words.take_while(plain).take(2));
+    name.join(" ")
 }
 
 fn finished<S: AsRef<str>>(words: &[S], result: std::io::Result<std::process::Output>) -> Outcome<std::process::Output> {
@@ -125,9 +117,9 @@ mod tests {
 
     #[test]
     fn command_names_omit_option_values_and_other_payloads() {
-        assert_eq!(command_name(&["jj", "--at-op", "operation-id", "--quiet", "git", "push", "remote"]), "jj git push");
-        assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "remote"]), "git push");
+        assert_eq!(command_name(&["jj", "--at-op", "operation-id", "--quiet", "git", "push", "--remote", "github"]), "jj git push");
+        assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "--quiet", "remote"]), "git push");
         assert_eq!(command_name(&["gh", "pr", "view", "12"]), "gh pr view");
-        assert_eq!(command_name(&["jj", "log", "git"]), "jj log");
+        assert_eq!(command_name(&["jj", "commit", "-m", "private words"]), "jj commit");
     }
 }
