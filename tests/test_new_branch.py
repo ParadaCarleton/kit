@@ -198,3 +198,27 @@ def test_a_broad_include_keeps_workspace_metadata_separate(repository: Repositor
     assert not (workspace / ".jj/only-in-main").exists()
     assert (workspace / ".jj/repo").is_file()
     assert Path(r.jj("root", at=workspace).strip()) == workspace
+
+
+def test_ignored_copy_does_not_follow_a_symlink_in_the_requested_revision(repository: Repository) -> None:
+    r = repository
+    shared = r.root.parent / "shared"
+    shared.mkdir()
+    shared_file = shared / "data.csv"
+    shared_file.write_text("shared\n")
+    downloads = r.root / "downloads"
+    downloads.symlink_to(shared)
+    r.jj("commit", "-m", "shared downloads")
+    old = r.commit("@-")
+    downloads.unlink()
+    ignore = r.root / ".gitignore"
+    ignore.write_text(ignore.read_text() + "/downloads/\n")
+    (r.root / ".worktreeinclude").write_text("/downloads/\n")
+    r.jj("commit", "-m", "use local downloads")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    downloads.mkdir()
+    (downloads / "data.csv").write_text("local\n")
+    workspace = made(r, "feature", *ROW, "--rev", old)
+    assert (workspace / "downloads").readlink() == shared
+    assert shared_file.read_text() == "shared\n"
+    assert r.jj("diff", "--summary", at=workspace) == ""

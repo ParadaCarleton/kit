@@ -9,9 +9,8 @@ use crate::process::{Failure, Outcome, fail, hushed_in, read_in, shell_code};
 use clap::Args;
 use std::ffi::OsStr;
 use std::fmt;
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -103,8 +102,8 @@ fn matching<'a>(files: Vec<Tracked<'a>>, source: &Path) -> Outcome<Vec<&'a Path>
     Ok(same)
 }
 
-/// The main checkout's ignored files that its `.worktreeinclude` lists, without the files of `tracked`.
-fn included(root: &Path, store: &str, tracked: &HashSet<&Path>) -> Outcome<Vec<PathBuf>> {
+/// List the main checkout's ignored files that `.worktreeinclude` selects.
+fn included(root: &Path, store: &str) -> Outcome<Vec<PathBuf>> {
     let patterns = root.join(".worktreeinclude");
     if !patterns.is_file() {
         return Ok(Vec::new());
@@ -125,7 +124,23 @@ fn included(root: &Path, store: &str, tracked: &HashSet<&Path>) -> Outcome<Vec<P
         return Err(refuse(format_args!("`git check-ignore` exited {code}")));
     }
     let ignored = done.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| Path::new(OsStr::from_bytes(name)));
-    Ok(ignored.filter(|path| !tracked.contains(path)).map(Path::to_owned).collect())
+    Ok(ignored.map(Path::to_owned).collect())
+}
+
+/// Allow an extra file at a vacant path reached through real directories.
+fn vacant(workspace: &Path, relative: &Path) -> Outcome<bool> {
+    let mut path = workspace.to_path_buf();
+    let mut parts = relative.iter().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() && parts.peek().is_some() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(refuse(format_args!("cannot inspect {}: {error}", path.display()))),
+        }
+    }
+    Ok(false)
 }
 
 /// Copy `files` from `source` into `workspace`, as reflinks where the filesystem has them. Return the problem that stopped it.
@@ -188,7 +203,7 @@ pub fn main(arguments: &Arguments) -> Outcome {
     let store = format!("--git-dir={}", jj(&root, &["git", "root"])?); // the main checkout may have no `.git`
     let tree = read_in(&root, &["git", &store, "ls-tree", "-r", "-z", base])?;
     let tracked = regular_files(&tree).ok_or_else(|| refuse("git ls-tree printed an unexpected line"))?;
-    let extra = included(&root, &store, &tracked.iter().map(|file| file.path).collect())?;
+    let extra = included(&root, &store)?;
     let files = matching(tracked, &source)?;
     let path = workspace.to_str().ok_or_else(|| refuse(format_args!("{} is not UTF-8", workspace.display())))?;
     fs::create_dir_all(parent.join(".worktrees"))?; // `jj workspace add` makes no parent folder
@@ -205,7 +220,13 @@ pub fn main(arguments: &Arguments) -> Outcome {
     if !leftover.is_empty() {
         return Err(refuse(format_args!("{path} starts with edits it should not have:\n{}", String::from_utf8_lossy(&leftover).trim())));
     }
-    if let Err(problem) = copy(&extra, &root, &workspace) {
+    let mut vacant_extras = Vec::new();
+    for relative in &extra {
+        if vacant(&workspace, relative)? {
+            vacant_extras.push(relative);
+        }
+    }
+    if let Err(problem) = copy(&vacant_extras, &root, &workspace) {
         eprintln!("new_branch: the workspace lacks some files that .worktreeinclude lists: the copy failed ({problem})");
     }
     fs::create_dir_all(workspace.join(".scratch"))?; // untracked, so a fresh workspace lacks it and a redirect into it fails
