@@ -218,8 +218,70 @@ fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
     Ok(moved.is_ok())
 }
 
-/// Rebase the PR's branch onto main, check it, push it to the branch and return its new commit.
+/// The workspaces with work of their own above the branch, one line each: `jj rebase` moves every descendant, whoever owns
+/// it. An empty working copy right on the branch holds nothing, so it may move along.
+fn work_above(heads: &Heads) -> Outcome<String> {
+    let Heads { base, branch, .. } = heads;
+    let resting = format!(r#"({branch}+ & empty() & description(exact:""))"#);
+    log(&format!("(({base}..{branch}):: ~ ::{branch} ~ {resting}) & working_copies() ~ @"), r#"working_copies ++ "\n""#)
+}
+
+/// Move the bookmark, and this workspace when it stands on the branch, from the commit `old` to `new`.
+fn repoint(bookmark: &str, old: &str, new: &str) -> Outcome {
+    // The revision is one commit only while the bookmark still names `old`.
+    quiet(&["jj", "bookmark", "set", bookmark, "--allow-backwards", "-r", &format!("exactly({new} | ({bookmark} ~ {old}), 1)")])?;
+    if !log(&format!("@ & {old}"), "commit_id")?.is_empty() {
+        return quiet(&["jj", "new", new]);
+    }
+    if !log(&format!("(@ & {old}+) ~ merges() ~ (all())-"), "commit_id")?.is_empty() {
+        return quiet(&["jj", "rebase", "-r", "@", "-d", new]);
+    }
+    Ok(())
+}
+
+/// Copy the branch beside itself, move the bookmark to the copy and return the copy's head. Other work stays on the old commits.
+fn copy_branch(heads: &Heads, bookmark: &str) -> Outcome<String> {
+    let Heads { base, branch, .. } = heads;
+    let token = token("land-pr-copy");
+    quiet(&["jj", "duplicate", &format!("{base}..{branch}"), "--config", &format!("land-pr.copy-token='{token}'")])?;
+    let lookup = format!(r#"if({}, id ++ "\n")"#, carries(&token));
+    let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", RECENT_OPERATIONS, "-T", &lookup])?;
+    let operation = operations.lines().next().ok_or_else(|| refuse("could not identify the copy of the branch; inspect the operation log before retrying"))?;
+    let copy = commit_at(operation, "exactly(heads(all() ~ at_operation(@-, all())), 1)")?;
+    repoint(bookmark, branch, &copy)?;
+    Ok(copy)
+}
+
+/// Rebase the PR's branch onto main, push it and return its new commit. When another workspace has work above the branch,
+/// land a copy: that work keeps its commits, and its owner moves it.
 fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
+    let Heads { operation, base, branch, published } = heads;
+    let on_main = !log(&format!("{branch} & {base}::"), "commit_id")?.is_empty();
+    let workspaces = if on_main { String::new() } else { work_above(heads)? };
+    if workspaces.is_empty() {
+        return rebase_and_push(heads, git_directory, remote, bookmark);
+    }
+    let copy = copy_branch(heads, bookmark)?;
+    let copied = Heads { operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
+    match rebase_and_push(&copied, git_directory, remote, bookmark) {
+        Ok(landing) => {
+            for workspace in workspaces.lines() {
+                println!("land-pr: {workspace} keeps its commits on the old branch. Its owner moves them: jj rebase -s 'roots({branch}..@)' -d main");
+            }
+            Ok(landing)
+        }
+        Err(failure) => {
+            // A reverted rebase leaves the bookmark on the copy. A rerun needs it on the validated head.
+            if log(&format!("{bookmark} & {copy}"), "commit_id").is_ok_and(|commit| !commit.is_empty()) {
+                repoint(bookmark, &copy, branch)?;
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// Rebase the branch onto main with everything above it, check it, push it to the branch and return its new commit.
+fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
     let Heads { operation, base, branch: revision, published } = heads;
     let remote_bookmark = format!("{bookmark}@{remote}");
     let on_main = !log(&format!("{revision} & {base}::"), "commit_id")?.is_empty();

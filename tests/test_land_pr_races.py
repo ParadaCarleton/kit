@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,9 +71,9 @@ class Landing:
 
 def land(
     tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
-    merge_on_recheck: bool = False, retarget: bool = False,
+    merge_on_recheck: bool = False, retarget: bool = False, prepare: Callable[[Callable[..., str]], None] = lambda run: None,
 ) -> Landing:
-    """Land a PR while `races` pushes of `other_file` win."""
+    """Land a PR while `races` pushes of `other_file` win. `prepare` gets a function that runs a command in a folder, before the landing."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
     config = tmp_path / "gitconfig"
     config.write_text('[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n')
@@ -110,6 +111,7 @@ def land(
     run("jj", "bookmark", "create", "feature", "-r", "@-", folder=work)
     run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
     head = run(git, f"--git-dir={server}", "rev-parse", "feature")
+    prepare(run)
     for name, text in (("gh", GH), ("git", GIT), ("jj", JJ)):
         (stubs / name).write_text(text)
         (stubs / name).chmod(0o755)
@@ -186,3 +188,42 @@ def test_land_pr_stops_retrying_if_the_pr_is_retargeted(tmp_path: Path) -> None:
     assert "PR 306 targets stack-base; land stack-base first" in landing.run.stderr
     assert landing.main_subjects == ["other 0", "start"]
     assert landing.remote_head == landing.validated_head
+
+
+@pytest.mark.parametrize("other_file", ["other.md", "feature.md"])
+def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str) -> None:
+    """Regression: the rebase of a landing moved the commits of 6 other workspaces, two of them into conflicts."""
+    def jj(*words: str, folder: str = "stacked") -> str:
+        environment = os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}
+        return subprocess.run(["jj", *words], cwd=tmp_path / folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
+
+    before = {}
+
+    def prepare(run: Callable[..., str]) -> None:
+        run("jj", "workspace", "add", "../stacked", "-r", "feature", folder=tmp_path / "work")
+        (tmp_path / "stacked/stacked.md").write_text("stacked\n")
+        jj("commit", "-m", "stacked")
+        jj("bookmark", "create", "stacked", "-r", "@-")
+        (tmp_path / "stacked/edit.md").write_text("edit\n")
+        jj("status")
+        before["stacked"] = jj("log", "--no-graph", "-r", "feature..@", "-T", 'commit_id ++ "\\n"')
+        # Main moves on, so the landing must rebase; a change to the branch's own file conflicts.
+        (tmp_path / "other" / other_file).write_text("other\n")
+        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
+            run("git", *words, folder=tmp_path / "other")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    after = jj("log", "--no-graph", "-r", f"{landing.validated_head}..@", "-T", 'commit_id ++ "\\n"')
+    assert after == before["stacked"]
+    assert jj("log", "--no-graph", "-r", "stacked", "-T", "commit_id") in after
+    if other_file == "feature.md":
+        assert landing.run.returncode == 1 and "conflicts in" in landing.run.stderr and landing.main_subjects == ["other", "start"], landing.run.stderr
+        assert jj("log", "--no-graph", "-r", "feature", "-T", "commit_id") == landing.validated_head
+    else:
+        assert landing.run.returncode == 0, landing.run.stderr
+        assert landing.main_subjects == ["feature", "other", "start"]
+        assert "stacked@ keeps its commits on the old branch" in landing.run.stdout
+        # The landing's own workspace holds nothing unlanded.
+        assert jj("log", "--no-graph", "-r", "main..@-", "-T", "commit_id", folder="work") == ""
+        jj("rebase", "-s", f"roots({landing.validated_head}..@)", "-d", "main")
+        assert jj("log", "--no-graph", "-r", "main..@", "-T", 'description.first_line() ++ if(conflict, " conflict") ++ "\\n"') == "stacked"
