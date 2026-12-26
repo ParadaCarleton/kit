@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -76,9 +77,21 @@ class Landing:
     main_subjects: list[str]
 
 
+class RunCommand(Protocol):
+    def __call__(self, *command: str, folder: Path = ...) -> str: ...
+
+
+def advance_main(run: RunCommand, folder: Path, filename: str) -> None:
+    """Push one new commit with `filename` from the other checkout."""
+    (folder / filename).write_text("other\n")
+    run("git", "add", ".", folder=folder)
+    run("git", "commit", "-qm", "other", folder=folder)
+    run("git", "push", "-q", "origin", "main", folder=folder)
+
+
 def land(
     tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
-    merge_on_recheck: bool = False, retarget: bool = False, prepare: Callable[[Callable[..., str]], None] = lambda run: None,
+    merge_on_recheck: bool = False, retarget: bool = False, prepare: Callable[[RunCommand], None] | None = None,
 ) -> Landing:
     """Land a PR while `races` pushes of `other_file` win. `prepare` gets a function that runs a command in a folder, before the landing."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
@@ -118,7 +131,8 @@ def land(
     run("jj", "bookmark", "create", "feature", "-r", "@-", folder=work)
     run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
     head = run(git, f"--git-dir={server}", "rev-parse", "feature")
-    prepare(run)
+    if prepare is not None:
+        prepare(run)
     for name, text in (("gh", GH), ("git", GIT), ("jj", JJ)):
         (stubs / name).write_text(text)
         (stubs / name).chmod(0o755)
@@ -198,10 +212,8 @@ def test_land_pr_stops_retrying_if_the_pr_is_retargeted(tmp_path: Path) -> None:
 
 
 def test_land_pr_checks_for_late_work_inside_the_rebase(tmp_path: Path) -> None:
-    def prepare(run: Callable[..., str]) -> None:
-        (tmp_path / "other/other.md").write_text("other\n")
-        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
-            run("git", *words, folder=tmp_path / "other")
+    def prepare(run: RunCommand) -> None:
+        advance_main(run, tmp_path / "other", "other.md")
         (tmp_path / "late-stack").touch()
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
@@ -218,15 +230,13 @@ def test_land_pr_preserves_an_edited_head_shared_by_two_workspaces(tmp_path: Pat
     shared = tmp_path / "shared"
     revision = tmp_path / "shared-head"
 
-    def prepare(run: Callable[..., str]) -> None:
+    def prepare(run: RunCommand) -> None:
         (work / "edit.md").write_text("owned by both workspaces\n")
         run("jj", "status", folder=work)
         run("jj", "workspace", "add", "--name", "shared", str(shared), folder=work)
         run("jj", "edit", "work@", folder=shared)
         revision.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=shared))
-        (tmp_path / "other/other.md").write_text("other\n")
-        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
-            run("git", *words, folder=tmp_path / "other")
+        advance_main(run, tmp_path / "other", "other.md")
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
     assert landing.run.returncode == 0, landing.run.stderr
@@ -243,15 +253,13 @@ def test_land_pr_preserves_unsnapshotted_edits_in_another_workspace(tmp_path: Pa
     stacked = tmp_path / "stacked"
     revision = tmp_path / "stacked-head"
 
-    def prepare(run: Callable[..., str]) -> None:
+    def prepare(run: RunCommand) -> None:
         run("jj", "workspace", "add", "--name", "stacked", "-r", "feature", str(stacked), folder=tmp_path / "work")
         if edit_branch:
             run("jj", "edit", "feature", folder=stacked)
         revision.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=stacked))
         (stacked / "edit.md").write_text("unsnapshotted\n")
-        (tmp_path / "other/other.md").write_text("other\n")
-        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
-            run("git", *words, folder=tmp_path / "other")
+        advance_main(run, tmp_path / "other", "other.md")
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
     assert landing.run.returncode == 0, landing.run.stderr
@@ -271,9 +279,9 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         environment = os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}
         return subprocess.run(["jj", *words], cwd=tmp_path / folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
 
-    before = {}
+    before: dict[str, str] = {}
 
-    def prepare(run: Callable[..., str]) -> None:
+    def prepare(run: RunCommand) -> None:
         with (tmp_path / "jj.toml").open("a") as settings:
             settings.write("\n[templates]\nduplicate_description = '\"local duplicate\"'\n")
         run("jj", "workspace", "add", "../stacked", "-r", "feature", folder=tmp_path / "work")
@@ -284,9 +292,7 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         jj("status")
         before["stacked"] = jj("log", "--no-graph", "-r", "feature..@", "-T", 'commit_id ++ "\\n"')
         # Main moves on, so the landing must rebase; a change to the branch's own file conflicts.
-        (tmp_path / "other" / other_file).write_text("other\n")
-        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
-            run("git", *words, folder=tmp_path / "other")
+        advance_main(run, tmp_path / "other", other_file)
         if move_fails:
             (tmp_path / "refuse-move").touch()
 
