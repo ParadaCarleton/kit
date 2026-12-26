@@ -237,5 +237,6 @@ fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
     progress.unpushed = Some(target.clone());
     check_commit(&target, &base, &files)?;
     push(&target, progress)?;
+    progress.hint = format!(" Commit {target} reached main. Could not finish separating leftover copies. Inspect them with `jj log -r 'divergent()'`.");
     separate_copies(&target)
 }

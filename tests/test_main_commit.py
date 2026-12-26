@@ -204,7 +204,7 @@ def test_jjs_main_never_leads_gits(workspace: tuple[Path, dict[str, str]], tmp_p
         assert pairs[-1][0] == pairs[-1][1]
 
 
-@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup", "immutable leftover"])
+@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup", "immutable leftover", "cleanup fails"])
 def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     workspace: Workspace, tmp_path: Path, ownership: str,
 ) -> None:
@@ -231,6 +231,9 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
         command = "bookmark create keep-copy" if ownership.startswith("bookmarked") else "abandon"
         race = f'if [ "$2" = metaedit ]; then "$TOOL" --ignore-working-copy {command} -r {leftover} || exit; fi\nexec "$TOOL" "$@"'
         tool_env = wrap("jj", race, tmp_path / "race", env)
+    if ownership == "cleanup fails":
+        fail_metaedit = 'if [ "$2" = metaedit ]; then exit 7; fi\nexec "$TOOL" "$@"'
+        tool_env = wrap("jj", fail_metaedit, tmp_path / "failing", env)
     done = run([str(SCRIPT), "board: mine", "board.md"], repo, tool_env)
     if ownership == "bookmarked":
         assert done.returncode == 1, done.stderr
@@ -239,8 +242,16 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
         assert main_files(repo, env) == {"base.md"}
         return
     assert main_files(repo, env) == {"base.md", "board.md"}
+    if ownership == "cleanup fails":
+        landed = run(["jj", "log", "-r", "main@github", "--no-graph", "-T", "commit_id"], repo, env)
+        landed.check_returncode()
+        assert done.returncode == 7 and "kit: `jj metaedit` exited 7" in done.stderr, done.stderr
+        last_line = done.stderr.splitlines()[-1]
+        assert f"Commit {landed.stdout} reached main" in last_line
+        assert "jj log -r 'divergent()'" in last_line
+        return
     if ownership.endswith("during cleanup"):
-        assert done.returncode != 0 and "main is pushed" in done.stderr.splitlines()[-1], done.stderr
+        assert done.returncode != 0 and "reached main" in done.stderr.splitlines()[-1], done.stderr
         assert "under a new change id" not in done.stderr
         if ownership.startswith("bookmarked"):
             assert run(["jj", "log", "-r", "keep-copy", "--no-graph", "-T", "change_id"], repo, env).stdout == checkout
