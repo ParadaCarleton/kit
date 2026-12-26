@@ -3,6 +3,7 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -118,6 +119,12 @@ PROJECT_REMOTES = ("mirror box:/mirrors/project\ngithub https://github.com/Parad
                "second ssh://box/project.git\n")
 
 
+class Landing(NamedTuple):
+    run: subprocess.CompletedProcess[str]
+    calls: list[str]
+    polls: int
+
+
 def land(tmp_path: Path, merged_at: int, edited: bool, repository: str = "ParadaCarleton/project", remotes: str = PROJECT_REMOTES,
          mergeable: str = "MERGEABLE", conflicted: bool = False,
          rebase_parent: str = "op-before", cwd: Path | None = None, stacked: str = "",
@@ -131,7 +138,7 @@ def land(tmp_path: Path, merged_at: int, edited: bool, repository: str = "Parada
          workspace_moved: bool = False, main_push_accepted: bool = False,
          branch_push_state: str = "rejected", local_main_differs: bool = False,
          rebase_parent_head: str | None = None, publish_check_fail: bool = False,
-         cross_repository: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str], int]:
+         cross_repository: bool = False) -> Landing:
     """
     Run land-pr in `cwd` (`tmp_path` when None) with GitHub reporting MERGED at poll `merged_at`, and the working-copy
     commit holding edits when `edited`. The PR lives in `repository`; `jj git remote list` prints `remotes`. GitHub reports `mergeable`;
@@ -171,7 +178,7 @@ def land(tmp_path: Path, merged_at: int, edited: bool, repository: str = "Parada
     result = subprocess.run([str(ROOT / "target/links" / "land-pr"), "306", *args], capture_output=True, text=True, env=environment, check=False,
                             cwd=cwd or tmp_path)
     calls = (tmp_path / "jj.log").read_text().splitlines()
-    return result, calls, int((tmp_path / "polls").read_text())
+    return Landing(run=result, calls=calls, polls=int((tmp_path / "polls").read_text()))
 
 
 def test_land_pr_waits_for_a_slow_merged_state(tmp_path: Path) -> None:
@@ -514,15 +521,14 @@ def test_land_pr_requires_a_named_corset_check_for_changes_to_package_src_or_ext
 def test_land_pr_waives_corset_only_for_newer_julia_versions_and_the_fork(
     tmp_path: Path, warmd_toml: str, skip_corset: bool,
 ) -> None:
-    result, calls, _ = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n",
-                            warmd_toml=warmd_toml)
-    assert (result.returncode == 0) == skip_corset, result.stderr
+    landing = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n", warmd_toml=warmd_toml)
+    assert (landing.run.returncode == 0) == skip_corset, landing.run.stderr
     if not skip_corset:
-        assert "no comment starting `Corset:`" in result.stderr
-        assert not any(call.startswith("git push") for call in calls)
-        checked, _, _ = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n",
-                              comments="Review: codex\\nCorset: 8433\\n", warmd_toml=warmd_toml)
-        assert checked.returncode == 0, checked.stderr
+        assert "no comment starting `Corset:`" in landing.run.stderr
+        assert not any(call.startswith("git push") for call in landing.calls)
+        checked = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n",
+                       comments="Review: codex\\nCorset: 8433\\n", warmd_toml=warmd_toml)
+        assert checked.run.returncode == 0, checked.run.stderr
 
 
 def test_land_pr_rejects_a_nonstring_julia_channel(tmp_path: Path) -> None:
