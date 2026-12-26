@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -138,7 +138,15 @@ fn ignored(checkout: &Path, store: &str, paths: &[u8]) -> Outcome<Vec<PathBuf>> 
     }
     // The list goes through a file: a pipe that both sides fill would block.
     let mut names: File = tempfile::tempfile()?;
-    names.write_all(paths)?;
+    {
+        let mut input = BufWriter::new(&mut names);
+        for path in paths.split_inclusive(|byte| *byte == 0) {
+            // Keep a leading colon in a filename from becoming Git pathspec syntax.
+            input.write_all(b"./")?;
+            input.write_all(path)?;
+        }
+        input.flush()?;
+    }
     names.rewind()?;
     let done = Command::new("git").args([store, "--work-tree=.", "check-ignore", "--no-index", "-z", "--stdin"]).current_dir(checkout).stdin(names).stderr(Stdio::inherit()).output()?;
     let code = shell_code(done.status);
@@ -147,7 +155,7 @@ fn ignored(checkout: &Path, store: &str, paths: &[u8]) -> Outcome<Vec<PathBuf>> 
     }
     let ignored = done.stdout.split(|byte| *byte == 0)
         .filter(|name| !name.is_empty() && !name.ends_with(b"/"))
-        .map(|name| Path::new(OsStr::from_bytes(name)));
+        .map(|name| Path::new(OsStr::from_bytes(name.strip_prefix(b"./").unwrap_or(name))));
     Ok(ignored.map(Path::to_owned).collect())
 }
 

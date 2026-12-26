@@ -291,3 +291,17 @@ def test_ignored_copy_excludes_files_tracked_by_noncolocated_main(tmp_path: Path
     workspace = made(r, "feature", *ROW, "--rev", r.base)
     assert not (workspace / "build/tracked.csv").exists()
     assert (workspace / "build/ignored.csv").read_text() == "ignored in both revisions\n"
+
+
+def test_an_ignored_filename_can_start_with_git_pathspec_syntax(repository: Repository) -> None:
+    r = repository
+    name = ":(glob)prices.csv"
+    ignore = r.root / ".gitignore"
+    ignore.write_text(ignore.read_text() + "/:*.csv\n")
+    (r.root / ".worktreeinclude").write_text("/:*.csv\n")
+    r.jj("commit", "-m", "lists")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    (r.root / name).write_text("literal filename\n")
+    workspace = made(r, "feature", *ROW)
+    assert (workspace / name).read_text() == "literal filename\n"
+    assert r.jj("diff", "--summary", at=workspace) == ""
