@@ -223,10 +223,9 @@ fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
     Ok(moved.is_ok())
 }
 
-/// Select working copies above the branch that a rebase must preserve.
+/// Select working copies a branch rebase would move. Their files can have unsnapshotted edits.
 fn work_to_keep(base: &str, branch: &str) -> String {
-    let resting = resting_on(branch);
-    format!("(({base}..{branch}):: ~ ::{branch} ~ {resting}) & working_copies()")
+    format!("({base}..{branch}):: & working_copies()")
 }
 
 /// Select empty, unlabelled leaves with no refs to preserve.
@@ -234,7 +233,7 @@ fn resting_on(branch: &str) -> String {
     format!(r#"({branch}+ & empty() & description(exact:"") ~ merges() ~ parents(all()) ~ (bookmarks() | remote_bookmarks() | tags()))"#)
 }
 
-/// List the other workspaces with work above the branch.
+/// List the other workspaces a rebase would move.
 fn work_above(heads: &Heads) -> Outcome<String> {
     log(&work_to_keep(&heads.base, &heads.branch),
         r#"working_copies.filter(|workspace| !workspace.current_workspace()).map(|workspace| workspace.name() ++ "@\n").join("")"#)

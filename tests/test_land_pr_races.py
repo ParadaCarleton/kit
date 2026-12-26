@@ -237,6 +237,30 @@ def test_land_pr_preserves_an_edited_head_shared_by_two_workspaces(tmp_path: Pat
         assert (folder / "edit.md").read_text() == "owned by both workspaces\n"
 
 
+@pytest.mark.parametrize("edit_branch", [False, True], ids=["empty child", "on branch"])
+def test_land_pr_preserves_unsnapshotted_edits_in_another_workspace(tmp_path: Path, edit_branch: bool) -> None:
+    stacked = tmp_path / "stacked"
+    revision = tmp_path / "stacked-head"
+
+    def prepare(run: Callable[..., str]) -> None:
+        run("jj", "workspace", "add", "--name", "stacked", "-r", "feature", str(stacked), folder=tmp_path / "work")
+        if edit_branch:
+            run("jj", "edit", "feature", folder=stacked)
+        revision.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=stacked))
+        (stacked / "edit.md").write_text("unsnapshotted\n")
+        (tmp_path / "other/other.md").write_text("other\n")
+        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
+            run("git", *words, folder=tmp_path / "other")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.main_subjects == ["feature", "other", "start"]
+    head = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=stacked,
+                          env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+    assert head.stdout == revision.read_text()
+    assert (stacked / "edit.md").read_text() == "unsnapshotted\n"
+
+
 @pytest.mark.parametrize("other_file", ["other.md", "feature.md"])
 def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str) -> None:
     """Regression: the rebase of a landing moved the commits of 6 other workspaces, two of them into conflicts."""
