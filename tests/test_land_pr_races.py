@@ -1,0 +1,103 @@
+"""Tests for `land-pr` with real jj and Git repositories, while other sessions push to main. `gh` and `jj git remote list` are stubs."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+LAND_PR = Path(__file__).resolve().parents[1] / "target/links/land-pr"
+
+GH = """#!/bin/sh
+case "$*" in
+  *baseRefName*) echo main ;;
+  *isCrossRepository*) echo false ;;
+  *headRefName*) echo feature ;;
+  *headRefOid*) "$REAL_GIT" --git-dir="$SERVER" rev-parse feature ;;
+  *nameWithOwner*) echo owner/name ;;
+  *mergeable*) echo MERGEABLE ;;
+  *"--json state"*) echo MERGED ;;
+  *"--json comments"*) echo "Review: codex" ;;
+esac
+"""
+
+JJ = """#!/bin/sh
+case "$*" in "git remote list") echo "github https://github.com/owner/name.git" ;; *) exec "$REAL_JJ" "$@" ;; esac
+"""
+
+# Before each of the first $RACES pushes to main, another session's commit reaches main.
+GIT = """#!/bin/sh
+case "$*" in *:refs/heads/main)
+  count=$(cat "$STUB/races")
+  if [ "$count" -lt "$RACES" ]; then
+    echo $((count + 1)) > "$STUB/races"
+    (cd "$STUB/other" && "$REAL_GIT" pull -q && echo "$count" > "$OTHER_FILE" && "$REAL_GIT" add . &&
+      "$REAL_GIT" commit -qm "other $count" && "$REAL_GIT" push -q origin main) || exit 9
+  fi ;;
+esac
+exec "$REAL_GIT" "$@"
+"""
+
+
+def land(tmp_path: Path, races: int, other_file: str) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+    """Land a PR that adds `feature.md` while `races` pushes of `other_file` win. Return the run, the PR's head and main's subjects."""
+    git, server = str(shutil.which("git")), tmp_path / "server.git"
+    config = tmp_path / "gitconfig"
+    config.write_text('[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n')
+    (tmp_path / "jj.toml").write_text('user.name = "Test"\nuser.email = "test@example.com"\n')
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    environment = os.environ | {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "JJ_CONFIG": str(tmp_path / "jj.toml"),
+                                "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races), "OTHER_FILE": other_file}
+
+    def run(*command: str, folder: Path = tmp_path) -> str:
+        return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
+
+    run(git, "init", "-q", "--bare", str(server))
+    run(git, "clone", "-q", str(server), "other")
+    (tmp_path / "other/start.md").write_text("start\n")
+    run(git, "add", ".", folder=tmp_path / "other")
+    run(git, "commit", "-qm", "start", folder=tmp_path / "other")
+    run(git, "push", "-q", "origin", "main", folder=tmp_path / "other")
+    run("jj", "git", "clone", "--colocate", "--remote", "github", str(server), "main-checkout")
+    run("jj", "workspace", "add", "../work", folder=tmp_path / "main-checkout")
+    work = tmp_path / "work"
+    (work / "feature.md").write_text("feature\n")
+    run("jj", "commit", "-m", "feature", folder=work)
+    run("jj", "bookmark", "create", "feature", "-r", "@-", folder=work)
+    run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
+    head = run(git, f"--git-dir={server}", "rev-parse", "feature")
+    for name, text in (("gh", GH), ("git", GIT), ("jj", JJ)):
+        (stubs / name).write_text(text)
+        (stubs / name).chmod(0o755)
+    (tmp_path / "races").write_text("0")
+    result = subprocess.run([str(LAND_PR), "306", "--expect-head", head], cwd=work, capture_output=True, text=True, check=False,
+                            env=environment | {"PATH": f"{stubs}:{os.environ['PATH']}"})
+    branches = run(git, f"--git-dir={server}", "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/feature")
+    return result, branches, run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines()
+
+
+@pytest.mark.parametrize("races", [0, 1, 3])
+def test_land_pr_rebases_again_when_another_push_reaches_main_first(tmp_path: Path, races: int) -> None:
+    # Regression: one such push stopped the run after it had moved the PR's head, so a rerun with the old head failed too.
+    result, branch, subjects = land(tmp_path, races, "other.md")
+    assert result.returncode == 0, result.stderr
+    assert subjects == ["feature", *(f"other {count}" for count in reversed(range(races))), "start"]
+    assert branch == ""
+
+
+def test_land_pr_stops_after_many_lost_races_and_names_the_new_head(tmp_path: Path) -> None:
+    result, branch, subjects = land(tmp_path, 100, "other.md")
+    assert result.returncode == 1
+    assert "feature" not in subjects
+    assert subjects.count("start") == 1 and len(subjects) == 7
+    assert f"is now at {branch.split()[1]}" in result.stderr
+
+
+def test_land_pr_stops_when_the_push_that_won_conflicts(tmp_path: Path) -> None:
+    result, branch, subjects = land(tmp_path, 1, "feature.md")
+    assert result.returncode == 1
+    assert "conflicts in" in result.stderr
+    assert subjects == ["other 0", "start"]
+    assert branch.startswith("feature ")

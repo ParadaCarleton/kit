@@ -8,6 +8,9 @@ use std::path::Path;
 
 const MERGED_POLLS: usize = 24;
 
+/// How often one run rebases again after another push reached main first.
+const MAIN_RACES: usize = 5;
+
 fn refuse(message: impl AsRef<str>) -> Failure {
     fail(1, format!("land-pr: {}", message.as_ref()))
 }
@@ -142,6 +145,29 @@ impl Rebase {
     }
 }
 
+/// Main, the PR's local bookmark and its remote branch, all read from one jj operation.
+/// Every later step names these commits, so a bookmark that another session moves cannot change what lands.
+struct Heads {
+    operation: String,
+    base: String,
+    branch: String,
+    published: String,
+}
+
+impl Heads {
+    /// Read the newest operation. Run it right after a fetch.
+    fn read(pr: &str, remote: &str, bookmark: &str) -> Outcome<Self> {
+        let operation = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?;
+        let base = commit_at(&operation, &format!("main & main@{remote}"))?;
+        if base.is_empty() {
+            return Err(refuse(format!("local main differs from main on {remote}; reconcile them before landing PR {pr}")));
+        }
+        let branch = commit_at(&operation, bookmark)?;
+        let published = commit_at(&operation, &format!("{bookmark}@{remote}"))?;
+        Ok(Self { operation, base, branch, published })
+    }
+}
+
 /// A PR lands only with a review record, and a change to the `src` or `ext` of a nested package on an older Julia only with a Corset record.
 fn check_records(pr: &str, headers: &str, revision: &str, base: &str) -> Outcome {
     let paths = read(&[
@@ -179,6 +205,50 @@ fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
     Ok(moved.is_ok())
 }
 
+/// Rebase the PR's branch onto main, check it, push it to the branch and return its new commit.
+fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
+    let Heads { operation, base, branch: revision, published } = heads;
+    let remote_bookmark = format!("{bookmark}@{remote}");
+    let on_main = !log(&format!("{revision} & {base}::"), "commit_id")?.is_empty();
+    let rebase = Rebase::run(revision, base)?;
+    let candidate = if on_main {
+        Landing { operation: operation.clone(), commit: revision.clone() }
+    } else {
+        rebase.landing(bookmark, revision)?
+    };
+    let landing = candidate.commit.as_str();
+    if !on_main {
+        let rewrites = read(&["jj", "--at-op", &candidate.operation, "evolog", "-r", landing, "--no-graph", "-T", r#"commit.commit_id() ++ "\n""#])?;
+        if rewrites.lines().filter(|line| !line.is_empty()).nth(1) != Some(revision.as_str()) {
+            return Err(refuse(format!("bookmark {bookmark} moved beside the rebase; nothing pushed")));
+        }
+    }
+    let conflicted = log(&format!("{base}..{landing}"), r#"if(conflict, commit_id.short(8) ++ " ")"#)?;
+    if !conflicted.is_empty() {
+        return Err(rebase.abort(&format!("conflicts in {conflicted}")));
+    }
+    if commit_at(&candidate.operation, &remote_bookmark)? != *published {
+        return Err(refuse(format!("remote bookmark {remote_bookmark} changed beside the rebase; nothing pushed")));
+    }
+    // Apply jj's publication checks to the same bookmark snapshot as the Git push.
+    if quiet(&["jj", "--at-op", &candidate.operation, "--quiet", "git", "push", "--dry-run", "--remote", remote, "-b", &format!("exact:{bookmark}")]).is_err() {
+        return Err(rebase.abort(&format!("jj refused to publish {bookmark}")));
+    }
+    let branch = format!("refs/heads/{bookmark}");
+    // The lease refuses a PR branch that moved since the fetch.
+    let lease = format!("--force-with-lease={branch}:{published}");
+    if show(&["git", git_directory, "push", &lease, remote, &format!("{landing}:{branch}")]).is_err() {
+        // Read the remote without changing the jj operation log that `Rebase::abort` checks.
+        let advertised = read(&["git", git_directory, "ls-remote", "--refs", remote, &branch])
+            .map_err(|_| refuse(format!("could not verify the push of {bookmark}. The local rebase remains. Check the remote branch before retrying")))?;
+        if advertised != format!("{landing}\t{branch}") {
+            return Err(rebase.abort(&format!("the push of {bookmark} failed. Verify the remote branch before retrying")));
+        }
+    }
+    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    Ok(candidate.commit)
+}
+
 /// Land `pr`. Main takes the commit its local bookmark names now, or the one the rebase rewrites directly from it. With
 /// `expected_head`, that commit, the PR and the remote branch must all be the validated head.
 #[allow(clippy::too_many_lines)] // one sequence of steps, read in order
@@ -207,65 +277,37 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         return Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")));
     }
     quiet(&["jj", "git", "fetch", "--remote", remote])?;
-    let checked_operation = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?;
-    let base = commit_at(&checked_operation, &format!("main & main@{remote}"))?;
-    if base.is_empty() {
-        return Err(refuse(format!("local main differs from main on {remote}; reconcile them before landing PR {pr}")));
-    }
-    // Every later step names these commits, so a bookmark that another session moves cannot change what lands.
-    let checked = commit_at(&checked_operation, bookmark)?;
-    let remote_bookmark = format!("{bookmark}@{remote}");
-    let published = commit_at(&checked_operation, &remote_bookmark)?;
+    let mut heads = Heads::read(pr, remote, bookmark)?;
     if let Some(expected) = expected_head
-        && [&field(pr, "headRefOid", ".headRefOid")?, &checked, &published].iter().any(|head| *head != expected)
+        && [&field(pr, "headRefOid", ".headRefOid")?, &heads.branch, &heads.published].iter().any(|head| *head != expected)
     {
         return Err(refuse(format!("PR {pr} or its bookmark moved after validation; expected head {expected}; nothing changed")));
     }
-    let on_main = !log(&format!("{checked} & {base}::"), "commit_id")?.is_empty();
-    let revision = checked.as_str();
-    check_records(pr, &headers, revision, &base)?;
+    check_records(pr, &headers, &heads.branch, &heads.base)?;
     if field(pr, "mergeable", ".mergeable")? == "CONFLICTING" {
         return Err(refuse(format!("GitHub reports PR {pr} conflicts with main; nothing changed")));
     }
 
-    let rebase = Rebase::run(revision, &base)?;
-    let candidate = if on_main {
-        Landing { operation: checked_operation, commit: checked.clone() }
-    } else {
-        rebase.landing(bookmark, revision)?
-    };
-    let landing = candidate.commit.as_str();
-    if !on_main {
-        let rewrites = read(&["jj", "--at-op", &candidate.operation, "evolog", "-r", landing, "--no-graph", "-T", r#"commit.commit_id() ++ "\n""#])?;
-        if rewrites.lines().filter(|line| !line.is_empty()).nth(1) != Some(revision) {
-            return Err(refuse(format!("bookmark {bookmark} moved beside the rebase; nothing pushed")));
-        }
-    }
-    let conflicted = log(&format!("{base}..{landing}"), r#"if(conflict, commit_id.short(8) ++ " ")"#)?;
-    if !conflicted.is_empty() {
-        return Err(rebase.abort(&format!("conflicts in {conflicted}")));
-    }
-    if commit_at(&candidate.operation, &remote_bookmark)? != published {
-        return Err(refuse(format!("remote bookmark {remote_bookmark} changed beside the rebase; nothing pushed")));
-    }
-    // Apply jj's publication checks to the same bookmark snapshot as the Git push.
-    if quiet(&["jj", "--at-op", &candidate.operation, "--quiet", "git", "push", "--dry-run", "--remote", remote, "-b", &format!("exact:{bookmark}")]).is_err() {
-        return Err(rebase.abort(&format!("jj refused to publish {bookmark}")));
-    }
     let git_directory = format!("--git-dir={}", read(&["jj", "git", "root"])?);
     let branch = format!("refs/heads/{bookmark}");
-    // The lease refuses a PR branch that moved since the fetch.
-    let lease = format!("--force-with-lease={branch}:{published}");
-    if show(&["git", &git_directory, "push", &lease, remote, &format!("{landing}:{branch}")]).is_err() {
-        // Read the remote without changing the jj operation log that `Rebase::abort` checks.
-        let advertised = read(&["git", &git_directory, "ls-remote", "--refs", remote, &branch])
-            .map_err(|_| refuse(format!("could not verify the push of {bookmark}. The local rebase remains. Check the remote branch before retrying")))?;
-        if advertised != format!("{landing}\t{branch}") {
-            return Err(rebase.abort(&format!("the push of {bookmark} failed. Verify the remote branch before retrying")));
+    let mut races = 0;
+    let landing = loop {
+        let landing = push_branch(&heads, &git_directory, remote, bookmark)?;
+        if push_main(&git_directory, remote, &landing)? {
+            break landing;
         }
-    }
-    quiet(&["jj", "git", "fetch", "--remote", remote])?;
-    push_main(&git_directory, remote, landing)?;
+        let rerun = format!("The branch of PR {pr} is now at {landing}; check it before you rerun land-pr");
+        let previous = std::mem::replace(&mut heads, Heads::read(pr, remote, bookmark)?);
+        if heads.base == previous.base || races == MAIN_RACES {
+            return Err(refuse(format!("{landing} is missing from main on {remote}. {rerun}")));
+        }
+        if heads.branch != landing || heads.published != landing {
+            return Err(refuse(format!("another push reached main first, and {bookmark} moved too. {rerun}")));
+        }
+        races += 1;
+        println!("land-pr: another push reached main first; rebasing PR {pr} again");
+    };
+    let landing = landing.as_str();
     wait_merged(pr)?;
 
     // GitHub closes a PR whose base branch is deleted, so stacked PRs move to main first.
@@ -301,19 +343,17 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
 }
 
 /// Push `landing` as main with Git and no force: the server refuses to drop a commit that reached main after the rebase.
-/// jj's push replaces it.
-fn push_main(git_directory: &str, remote: &str, landing: &str) -> Outcome {
+/// jj's push replaces it. Return whether main holds `landing` now.
+fn push_main(git_directory: &str, remote: &str, landing: &str) -> Outcome<bool> {
     let pushed = show(&["git", git_directory, "push", remote, &format!("{landing}:refs/heads/main")]);
     // The fetch moves the local main bookmark to the pushed commit.
     quiet(&["jj", "git", "fetch", "--remote", remote])
         .map_err(|_| refuse(format!("could not verify main on {remote} after pushing {landing}. Check main before retrying")))?;
     if pushed.is_err() {
         let published = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{landing} & ::(main@{remote})"), "--no-graph", "-T", "commit_id"])?;
-        if published != landing {
-            return Err(refuse(format!("{landing} is missing from main on {remote}. Check the PR head before you rerun land-pr")));
-        }
+        return Ok(published == landing);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Wait until GitHub marks the pushed PR merged, which takes up to a minute (PR 306 took 50 s).
