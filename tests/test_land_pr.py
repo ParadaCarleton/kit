@@ -523,9 +523,10 @@ def test_land_pr_waives_corset_only_for_newer_julia_versions_and_the_fork(
 ) -> None:
     landing = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n", warmd_toml=warmd_toml)
     assert (landing.run.returncode == 0) == skip_corset, landing.run.stderr
+    assert (MAIN_PUSH in landing.calls) == skip_corset
     if not skip_corset:
         assert "no comment starting `Corset:`" in landing.run.stderr
-        assert not any(call.startswith("git push") for call in landing.calls)
+        assert not any(call.startswith(("git push", "git-direct")) for call in landing.calls)
         checked = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n",
                        comments="Review: codex\\nCorset: 8433\\n", warmd_toml=warmd_toml)
         assert checked.run.returncode == 0, checked.run.stderr
