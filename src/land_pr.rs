@@ -256,7 +256,9 @@ fn repoint(bookmark: &str, old: &str, new: &str) -> Outcome {
 fn copy_branch(heads: &Heads, bookmark: &str) -> Outcome<String> {
     let Heads { base, branch, .. } = heads;
     let token = token("land-pr-copy");
-    quiet(&["jj", "duplicate", &format!("{base}..{branch}"), "--config", &format!("land-pr.copy-token='{token}'")])?;
+    quiet(&["jj", "duplicate", &format!("{base}..{branch}"),
+        "--config", &format!("land-pr.copy-token='{token}'"), "--config", "templates.duplicate_description='description'",
+    ])?;
     let lookup = format!(r#"if({}, id ++ "\n")"#, carries(&token));
     let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", RECENT_OPERATIONS, "-T", &lookup])?;
     let operation = operations.lines().next().ok_or_else(|| refuse("could not identify the copy of the branch; inspect the operation log before retrying"))?;

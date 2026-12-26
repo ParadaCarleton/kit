@@ -271,6 +271,8 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
     before = {}
 
     def prepare(run: Callable[..., str]) -> None:
+        with (tmp_path / "jj.toml").open("a") as settings:
+            settings.write("\n[templates]\nduplicate_description = '\"local duplicate\"'\n")
         run("jj", "workspace", "add", "../stacked", "-r", "feature", folder=tmp_path / "work")
         (tmp_path / "stacked/stacked.md").write_text("stacked\n")
         jj("commit", "-m", "stacked")
