@@ -97,6 +97,7 @@ def guarded(stub: str) -> str:
 
 
 # Git without force, so the server refuses to drop a commit from main.
+KEEP = "--config git.abandon-unreachable-commits=false"
 MAIN_PUSH = "git-direct --git-dir=/repo/.git push github rebased:refs/heads/main"
 # The lease keeps a branch that another session moved after the landing.
 BRANCH_DELETE = "git-direct --git-dir=/repo/.git push --force-with-lease=refs/heads/feature:rebased github :refs/heads/feature"
@@ -338,7 +339,7 @@ def test_land_pr_finishes_when_main_takes_the_push_but_the_connection_breaks(tmp
     assert result.returncode == 0, result.stderr
     assert "retargeted PR 307 to main" in result.stdout
     assert BRANCH_DELETE in calls
-    assert calls.index("git fetch --remote github", calls.index(MAIN_PUSH)) < calls.index(BRANCH_DELETE)
+    assert calls.index(f"git fetch --remote github {KEEP}", calls.index(MAIN_PUSH)) < calls.index(BRANCH_DELETE)
 
 
 def test_land_pr_never_reverts_another_sessions_operation_after_a_noop_rebase(tmp_path: Path) -> None:
@@ -379,7 +380,7 @@ def test_land_pr_pushes_to_the_remote_that_names_the_pr_repository(tmp_path: Pat
     result, calls, _ = land(tmp_path, merged_at=1, edited=False, repository=repository, remotes=remotes, warmd_toml="")
     assert result.returncode == 0, result.stderr
     assert "file show -r abcd1234 warmd.toml" not in calls
-    assert {call for call in calls if call.startswith("git ")} == {f"git fetch --remote {remote}", "git remote list", "git root"}
+    assert {call for call in calls if call.startswith("git ")} == {f"git fetch --remote {remote} {KEEP}", f"git import {KEEP}", "git remote list", "git root"}
     assert f"git-direct --git-dir=/repo/.git push --force-with-lease=refs/heads/feature:{'a' * 40} {remote} rebased:refs/heads/feature" in calls
     assert f"git-direct --git-dir=/repo/.git push {remote} rebased:refs/heads/main" in calls
 

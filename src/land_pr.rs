@@ -28,6 +28,15 @@ fn commit_at(operation: &str, revision: &str) -> Outcome<String> {
     read(&["jj", "--at-op", operation, "log", "-r", revision, "--no-graph", "-T", "commit_id"])
 }
 
+/// Fetch `remote` and keep the commits that a moved remote branch leaves. By default jj abandons them and moves the work
+/// that another workspace has above them, without their changes.
+fn fetch(remote: &str) -> Outcome {
+    let keep = ["--config", "git.abandon-unreachable-commits=false"];
+    // Read the refs of our own push first. During the fetch, another session's command could read them and abandon.
+    quiet(&["jj", "git", "import", keep[0], keep[1]])?;
+    quiet(&["jj", "git", "fetch", "--remote", remote, keep[0], keep[1]])
+}
+
 /// One field of a PR, read through `gh`.
 fn field(pr: &str, name: &str, query: &str) -> Outcome<String> {
     read(&["gh", "pr", "view", pr, "--json", name, "-q", query])
@@ -344,7 +353,7 @@ fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &
             return Err(rebase.abort(&format!("the push of {bookmark} failed. Verify the remote branch before retrying")));
         }
     }
-    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    fetch(remote)?;
     Ok(candidate.commit)
 }
 
@@ -372,7 +381,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     if !has_line(&headers, r"^Review:[ \t]*\S") {
         return Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")));
     }
-    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    fetch(remote)?;
     let mut heads = Heads::read(pr, remote, bookmark)?;
     if let Some(expected) = expected_head
         && [&field(pr, "headRefOid", ".headRefOid")?, &heads.branch, &heads.published].iter().any(|head| *head != expected)
@@ -430,13 +439,24 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     if deletion.is_err() {
         eprintln!("land-pr: could not confirm deletion of branch {bookmark} on {remote}");
     }
-    quiet(&["jj", "git", "fetch", "--remote", remote])?;
+    fetch(remote)?;
     let landed: String = landing.chars().take(8).collect();
+    // A stacked head that another workspace holds stayed on the commits before the landing.
+    let mut kept = Vec::new();
+    for head in &stacked_heads {
+        if !log(&format!("present({head}) ~ {landing}::"), "commit_id")?.is_empty() {
+            kept.push(head.clone());
+        }
+    }
+    stacked_heads.retain(|head| !kept.contains(head));
     // Publish the rebased stacked heads before any local working-copy cleanup.
     let failed: Vec<&str> =
         stacked_heads.iter().map(String::as_str).filter(|head| show(&["jj", "git", "push", "--remote", remote, "-b", head]).is_err()).collect();
     let moved = move_working_copy(pr, &landed)?;
     println!("landed PR {pr} at {landed}");
+    for head in &kept {
+        println!("land-pr: the PR of {head} still shows the landed commits. Its owner rebases it onto main with `--skip-emptied`");
+    }
     if !failed.is_empty() {
         return Err(refuse(format!("push failed for stacked heads {}; push them by hand", failed.join(" "))));
     }
@@ -451,7 +471,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
 fn push_main(git_directory: &str, remote: &str, landing: &str) -> Outcome<bool> {
     let pushed = show(&["git", git_directory, "push", remote, &format!("{landing}:refs/heads/main")]);
     // The fetch moves the local main bookmark to the pushed commit.
-    quiet(&["jj", "git", "fetch", "--remote", remote])
+    fetch(remote)
         .map_err(|_| refuse(format!("could not verify main on {remote} after pushing {landing}. Check main before retrying")))?;
     if pushed.is_err() {
         let published = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{landing} & ::(main@{remote})"), "--no-graph", "-T", "commit_id"])?;

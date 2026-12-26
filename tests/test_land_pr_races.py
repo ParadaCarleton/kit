@@ -17,7 +17,9 @@ case "$*" in
   *baseRefName*)
     if [ "$RETARGET" = 1 ] && [ "$(cat "$STUB/races")" = 1 ]; then echo stack-base; else echo main; fi ;;
   *isCrossRepository*) echo false ;;
+  *"view 307"*headRefName*) echo stacked ;;
   *headRefName*) echo feature ;;
+  *pulls*) if [ -f "$STUB/stacked-pr" ]; then echo 307; fi ;;
   *headRefOid*) "$REAL_GIT" --git-dir="$SERVER" rev-parse feature ;;
   *nameWithOwner*) echo owner/name ;;
   *mergeable*) echo MERGEABLE ;;
@@ -288,6 +290,8 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         (tmp_path / "stacked/stacked.md").write_text("stacked\n")
         jj("commit", "-m", "stacked")
         jj("bookmark", "create", "stacked", "-r", "@-")
+        run("jj", "git", "push", "--remote", "github", "-b", "stacked", folder=tmp_path / "stacked")
+        (tmp_path / "stacked-pr").touch()
         (tmp_path / "stacked/edit.md").write_text("edit\n")
         jj("status")
         before["stacked"] = jj("log", "--no-graph", "-r", "feature..@", "-T", 'commit_id ++ "\\n"')
@@ -311,7 +315,8 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         assert landing.run.returncode == 0, landing.run.stderr
         assert landing.main_subjects == ["feature", "other", "start"]
         assert "stacked@ keeps its commits on the old branch" in landing.run.stdout
+        assert "the PR of stacked still shows the landed commits" in landing.run.stdout
         # The landing's own workspace holds nothing unlanded.
         assert jj("log", "--no-graph", "-r", "main..@-", "-T", "commit_id", folder="work") == ""
-        jj("rebase", "-s", f"roots({landing.validated_head}..@)", "-d", "main")
+        jj("rebase", "--skip-emptied", "-b", "@", "-d", "main")
         assert jj("log", "--no-graph", "-r", "main..@", "-T", 'description.first_line() ++ if(conflict, " conflict") ++ "\\n"') == "stacked"
