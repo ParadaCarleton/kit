@@ -266,10 +266,15 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
         assert run(["jj", "file", "show", "-r", copy, "plan.md"], repo, env).stdout == "another session's\n"
         assert "under a new change id" not in done.stderr
         return
-    assert not run(["jj", "log", "-r", "divergent()", "--no-graph", "-T", "commit_id"], repo, env).stdout
-    left = run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", 'change_id ++ "\\n"'], repo, env).stdout.split()
-    assert len(left) == 1
-    assert left != [checkout]
+    divergent = run(["jj", "log", "-r", "divergent()", "--no-graph", "-T", "commit_id"], repo, env)
+    assert divergent.returncode == 0 and divergent.stdout == "", divergent.stderr
+    leftover = run(["jj", "log", "-r", 'exactly(files("plan.md"), 1)', "--no-graph", "-T", "change_id"], repo, env)
+    leftover.check_returncode()
+    assert leftover.stdout and leftover.stdout != checkout
+    changes = run(["jj", "diff", "--name-only", "-r", leftover.stdout], repo, env)
+    assert changes.returncode == 0 and changes.stdout.splitlines() == ["plan.md"], changes.stderr
+    plan = run(["jj", "file", "show", "-r", leftover.stdout, "plan.md"], repo, env)
+    assert plan.returncode == 0 and plan.stdout == "another session's\n", plan.stderr
 
 
 def test_it_asks_which_edits_to_recover_from_two_divergent_copies(
