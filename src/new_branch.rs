@@ -7,6 +7,7 @@
 use crate::checkout::{jj, main_checkout, stamp};
 use crate::process::{Failure, Outcome, fail, hushed_in, read_in, shell_code};
 use clap::Args;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -120,7 +121,14 @@ fn included(root: &Path, store: &str) -> Outcome<Vec<PathBuf>> {
         "git", store, "--work-tree=.", "ls-files", "--others", "--ignored", &exclude, "-z", "--", ".",
         ":(top,exclude).worktrees", ":(top,exclude).jj", ":(top,exclude).git",
     ])?;
-    ignored(root, store, &listed)
+    let mut extras = ignored(root, store, &listed)?;
+    if !extras.is_empty() {
+        // An internal Git store has no index of the main checkout's tracked files.
+        let listing = read_in(root, &["jj", "--ignore-working-copy", "file", "list", "-r", "@", "-T", r#"path ++ "\0""#])?;
+        let tracked: HashSet<&Path> = listing.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| Path::new(OsStr::from_bytes(name))).collect();
+        extras.retain(|path| !tracked.contains(path.as_path()));
+    }
+    Ok(extras)
 }
 
 /// Select the paths that Git ignores in this checkout.

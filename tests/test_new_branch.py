@@ -272,3 +272,22 @@ def test_a_listed_directory_does_not_copy_an_embedded_repository(repository: Rep
     workspace = made(r, "feature", *ROW)
     assert not (workspace / "build/vendor").exists()
     assert (workspace / "build/output.txt").read_text() == "ordinary ignored file\n"
+
+
+def test_ignored_copy_excludes_files_tracked_by_noncolocated_main(tmp_path: Path) -> None:
+    r = Repository(tmp_path, colocate=False)
+    ignore = r.root / ".gitignore"
+    ignored = ignore.read_text()
+    ignore.write_text(ignored.replace("build/\n", ""))
+    build = r.root / "build"
+    build.mkdir()
+    (build / "tracked.csv").write_text("tracked on main\n")
+    r.jj("commit", "-m", "track a file in build")
+    ignore.write_text(ignored)
+    (r.root / ".worktreeinclude").write_text("/build/\n")
+    r.jj("commit", "-m", "ignore new build files")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    (build / "ignored.csv").write_text("ignored in both revisions\n")
+    workspace = made(r, "feature", *ROW, "--rev", r.base)
+    assert not (workspace / "build/tracked.csv").exists()
+    assert (workspace / "build/ignored.csv").read_text() == "ignored in both revisions\n"
