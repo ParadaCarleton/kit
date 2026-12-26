@@ -286,7 +286,7 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
     match pushed {
         Ok(landing) => {
             for workspace in workspaces.lines() {
-                println!("land-pr: {workspace} keeps its commits on the old branch. Its owner moves them: jj rebase -s 'roots({branch}..@)' -d main");
+                println!("land-pr: {workspace} keeps its commits on the old branch.");
             }
             Ok(landing)
         }

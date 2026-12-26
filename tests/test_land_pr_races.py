@@ -256,6 +256,8 @@ def test_land_pr_preserves_unsnapshotted_edits_in_another_workspace(tmp_path: Pa
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
     assert landing.run.returncode == 0, landing.run.stderr
     assert landing.main_subjects == ["feature", "other", "start"]
+    assert "stacked@ keeps its commits on the old branch" in landing.run.stdout
+    assert "jj rebase -s" not in landing.run.stdout
     head = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=stacked,
                           env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
     assert head.stdout == revision.read_text()
