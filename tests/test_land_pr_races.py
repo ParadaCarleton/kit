@@ -39,6 +39,10 @@ case "$*" in *:refs/heads/main)
       printf '%s\n' "${OTHER_CONTENT:-$count}" > "$OTHER_FILE" && "$REAL_GIT" add . && "$REAL_GIT" commit -qm "other $count" || exit 9
       if [ "$REWRITE_MAIN" = 1 ]; then "$REAL_GIT" push -q --force origin main; else "$REAL_GIT" push -q origin main; fi
     ) || exit 9
+    if [ "$MOVE_FEATURE" = 1 ]; then
+      (cd "$STUB/other" && "$REAL_GIT" fetch -q origin feature && "$REAL_GIT" switch -q --detach FETCH_HEAD &&
+        "$REAL_GIT" commit -qm "new feature head" --allow-empty && "$REAL_GIT" push -q origin HEAD:refs/heads/feature) || exit 9
+    fi
   fi ;;
 esac
 exec "$REAL_GIT" "$@"
@@ -48,11 +52,14 @@ exec "$REAL_GIT" "$@"
 @dataclass(frozen=True)
 class Landing:
     run: subprocess.CompletedProcess[str]
+    validated_head: str
     remote_head: str
     main_subjects: list[str]
 
 
-def land(tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False) -> Landing:
+def land(
+    tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
+) -> Landing:
     """Land a PR while `races` pushes of `other_file` win."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
     config = tmp_path / "gitconfig"
@@ -63,7 +70,7 @@ def land(tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = Fa
     environment = os.environ | {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "JJ_CONFIG": str(tmp_path / "jj.toml"),
                                 "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races),
                                 "OTHER_FILE": other_file, "REWRITE_MAIN": "1" if rewrite_main else "0",
-                                "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else ""}
+                                "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else "", "MOVE_FEATURE": "1" if move_feature else "0"}
 
     def run(*command: str, folder: Path = tmp_path) -> str:
         return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
@@ -97,7 +104,8 @@ def land(tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = Fa
     result = subprocess.run([str(LAND_PR), "306", "--expect-head", head], cwd=work, capture_output=True, text=True, check=False,
                             env=environment | {"PATH": f"{stubs}:{os.environ['PATH']}"})
     remote_head = run(git, f"--git-dir={server}", "for-each-ref", "--format=%(objectname)", "refs/heads/feature")
-    return Landing(run=result, remote_head=remote_head, main_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines())
+    return Landing(run=result, validated_head=head, remote_head=remote_head,
+                   main_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines())
 
 
 @pytest.mark.parametrize("races", [0, 1, 3])
@@ -114,7 +122,7 @@ def test_land_pr_stops_after_many_lost_races_and_names_the_new_head(tmp_path: Pa
     assert landing.run.returncode == 1
     assert "feature" not in landing.main_subjects
     assert landing.main_subjects.count("start") == 1 and len(landing.main_subjects) == 7
-    assert f"is now at {landing.remote_head}" in landing.run.stderr
+    assert f"Last published {landing.remote_head}" in landing.run.stderr
 
 
 def test_land_pr_stops_when_the_push_that_won_conflicts(tmp_path: Path) -> None:
@@ -139,3 +147,12 @@ def test_land_pr_checks_corset_when_the_push_that_won_downgrades_julia(tmp_path:
     assert "no comment starting `Corset:`" in landing.run.stderr
     assert landing.main_subjects == ["other 0", "start"]
     assert landing.remote_head
+
+
+def test_land_pr_does_not_report_a_stale_head_as_current(tmp_path: Path) -> None:
+    landing = land(tmp_path, 1, "other.md", move_feature=True)
+    assert landing.run.returncode == 1, landing.run.stderr
+    assert landing.remote_head and landing.remote_head != landing.validated_head
+    assert "feature moved too" in landing.run.stderr
+    assert f"Last published {landing.validated_head}" in landing.run.stderr
+    assert landing.main_subjects == ["other 0", "start"]

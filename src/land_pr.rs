@@ -296,7 +296,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         if push_main(&git_directory, remote, &landing)? {
             break landing;
         }
-        let rerun = format!("The branch of PR {pr} is now at {landing}; check it before you rerun land-pr");
+        let rerun = format!("Last published {landing} to the branch of PR {pr}. Check its current head before you rerun land-pr");
         let previous = std::mem::replace(&mut heads, Heads::read(pr, remote, bookmark)?);
         if heads.base == previous.base || races == MAIN_RACES {
             return Err(refuse(format!("{landing} is missing from main on {remote}. {rerun}")));
