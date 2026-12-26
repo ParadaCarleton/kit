@@ -298,6 +298,9 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         }
         let rerun = format!("Last published {landing} to the branch of PR {pr}. Check its current head before you rerun land-pr");
         let previous = std::mem::replace(&mut heads, Heads::read(pr, remote, bookmark)?);
+        if commit_at(&heads.operation, &format!("{landing} & ::{}", heads.base))? == landing {
+            break landing;
+        }
         if heads.base == previous.base || races == MAIN_RACES {
             return Err(refuse(format!("{landing} is missing from main on {remote}. {rerun}")));
         }

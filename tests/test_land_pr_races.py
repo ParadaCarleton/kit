@@ -24,7 +24,17 @@ esac
 """
 
 JJ = """#!/bin/sh
-case "$*" in "git remote list") echo "github https://github.com/owner/name.git" ;; *) exec "$REAL_JJ" "$@" ;; esac
+case "$*" in
+  "git remote list") echo "github https://github.com/owner/name.git"; exit 0 ;;
+  "--ignore-working-copy op log --no-graph -n 1 -T id")
+    if [ "$MERGE_ON_RECHECK" = 1 ] && [ "$(cat "$STUB/races")" = 1 ] && [ ! -e "$STUB/merged" ]; then
+      touch "$STUB/merged" || exit 9
+      (cd "$STUB/other" && "$REAL_GIT" fetch -q origin feature &&
+        "$REAL_GIT" merge -q --no-ff -m "joined by another session" FETCH_HEAD && "$REAL_GIT" push -q origin main) || exit 9
+      "$REAL_JJ" git fetch --remote github >&2 || exit 9
+    fi ;;
+esac
+exec "$REAL_JJ" "$@"
 """
 
 # Before each of the first $RACES pushes to main, another session's commit reaches main.
@@ -59,6 +69,7 @@ class Landing:
 
 def land(
     tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
+    merge_on_recheck: bool = False,
 ) -> Landing:
     """Land a PR while `races` pushes of `other_file` win."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
@@ -70,7 +81,8 @@ def land(
     environment = os.environ | {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "JJ_CONFIG": str(tmp_path / "jj.toml"),
                                 "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races),
                                 "OTHER_FILE": other_file, "REWRITE_MAIN": "1" if rewrite_main else "0",
-                                "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else "", "MOVE_FEATURE": "1" if move_feature else "0"}
+                                "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else "", "MOVE_FEATURE": "1" if move_feature else "0",
+                                "MERGE_ON_RECHECK": "1" if merge_on_recheck else "0"}
 
     def run(*command: str, folder: Path = tmp_path) -> str:
         return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
@@ -156,3 +168,12 @@ def test_land_pr_does_not_report_a_stale_head_as_current(tmp_path: Path) -> None
     assert "feature moved too" in landing.run.stderr
     assert f"Last published {landing.validated_head}" in landing.run.stderr
     assert landing.main_subjects == ["other 0", "start"]
+
+
+def test_land_pr_finishes_if_another_session_lands_the_commit_before_retry(tmp_path: Path) -> None:
+    landing = land(tmp_path, 1, "other.md", merge_on_recheck=True)
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.main_subjects[0] == "joined by another session"
+    assert sorted(landing.main_subjects[1:]) == ["feature", "other 0", "start"]
+    assert "rebasing PR 306 again" not in landing.run.stdout
+    assert landing.remote_head == ""
