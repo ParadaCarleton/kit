@@ -111,12 +111,10 @@ impl Rebase {
     /// Rebase the branch of `revision` onto main.
     fn run(revision: &str, base: &str, on_main: bool) -> Outcome<Self> {
         let rebase = Self { before: read(&["jj", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?, token: token("land-pr") };
-        let source = if on_main {
-            revision.to_owned()
-        } else {
-            format!("{revision} | exactly(({}) ~ @, 0)", work_to_keep(base, revision))
-        };
-        show(&["jj", "rebase", "-b", &source, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
+        if !on_main {
+            let source = format!("{revision} | exactly(({}) ~ @, 0)", work_to_keep(base, revision));
+            show(&["jj", "rebase", "-b", &source, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
+        }
         Ok(rebase)
     }
 

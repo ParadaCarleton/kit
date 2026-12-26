@@ -356,6 +356,7 @@ def test_land_pr_reports_a_failed_push_with_no_rebase_to_revert(tmp_path: Path) 
                             expected_head=head, live_head=head, local_head=head, fetched_head=head, on_main=head)
     assert result.returncode == 1
     assert "No local rebase to revert" in result.stderr
+    assert not any(call.startswith("rebase -b") for call in calls)
     assert not any(call.startswith(("op revert", "bookmark")) or call.endswith(":refs/heads/main") for call in calls)
 
 
