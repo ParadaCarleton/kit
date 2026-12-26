@@ -152,3 +152,34 @@ def test_a_refused_call_makes_nothing(repository: Repository, case: str) -> None
     done = r.tool("new_branch", *words)
     assert done.returncode != 0 and done.stdout == "" and reason in done.stderr, done.stderr
     assert (r.logged(), workspaces(r), {str(path) for path in (r.root / ".worktrees").glob("**/other")}) == before
+
+
+@pytest.mark.parametrize("colocate", [True, False])
+def test_a_new_workspace_gets_its_own_copy_of_the_listed_ignored_files(tmp_path: Path, colocate: bool) -> None:
+    r = Repository(tmp_path, colocate=colocate)
+    (r.root / ".gitignore").write_text(".worktrees/\n.scratch/\ndownloads/\n")
+    (r.root / ".worktreeinclude").write_text("/downloads/*\n!/downloads/scraped/\n/plain.txt\n")
+    r.jj("commit", "-m", "lists")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    (r.root / "downloads/scraped").mkdir(parents=True)
+    (r.root / "downloads/deep").mkdir()
+    for name in ("downloads/with space.csv", "downloads/deep/new\nline.csv", "downloads/scraped/page.html", "plain.txt"):
+        (r.root / name).write_text(name)
+    work = made(r, "work", *ROW)
+    experiment = made(r, "trial", "--inside", "work", "--rev", "@", at=work)
+    listed = {".gitignore", ".worktreeinclude", "downloads/with space.csv", "downloads/deep/new\nline.csv"}
+    for workspace in (work, experiment):
+        assert set(files(workspace)) - {str(path.relative_to(work)) for path in experiment.rglob("*")} == listed, "neither the page nor the file that nothing ignores"
+        assert r.jj("diff", "--summary", at=workspace) == ""
+    (work / "downloads/with space.csv").write_text("an edit in the workspace")
+    assert (r.root / "downloads/with space.csv").read_text() == "downloads/with space.csv"
+
+
+def test_a_failed_copy_of_the_listed_files_is_reported(repository: Repository) -> None:
+    (repository.root / ".worktreeinclude").write_text("/build/*\n")
+    (repository.root / "build").mkdir()
+    (repository.root / "build/output").write_text("ignored\n")
+    (repository.tools / "cp").write_text("#!/bin/sh\nexit 1\n")
+    (repository.tools / "cp").chmod(0o755)
+    done = repository.tool("new_branch", "feature", *ROW)
+    assert done.returncode == 0 and "lacks some files that .worktreeinclude lists" in done.stderr

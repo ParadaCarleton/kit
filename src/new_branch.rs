@@ -3,21 +3,26 @@
 //! The workspace's files are reflinks (copy-on-write) of another checkout's files, so a new workspace costs almost no disk.
 //! jj adds it with no files, the tracked files whose content matches the revision are copied, and `jj sparse reset` checks
 //! out the rest. A file that differs from the revision is never copied, so an interrupted run leaves no stale edit.
+//! Ignored files, such as downloads that tests read, come from the main checkout when its `.worktreeinclude` lists them.
 use crate::checkout::{jj, main_checkout, stamp};
-use crate::process::{Failure, Outcome, fail, hushed_in, read_in};
+use crate::process::{Failure, Outcome, fail, hushed_in, read_in, shell_code};
 use clap::Args;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const HELP: &str = "\
 The branch gets a row in the main checkout's branches.tsv: name, date, owner, base commit, purpose.
 `branches` prints every row with its status.
+
+A file `.worktreeinclude` in the main checkout lists ignored files to copy from there, in the syntax of .gitignore.
+A file that .gitignore does not ignore is never copied.
 
 --inside makes .worktrees/NAME in the folder of the workspace WORK. It takes no owner and no purpose, because
 WORK's row covers it. --rev is then read in WORK's folder, so `@` is WORK's working copy.
@@ -98,8 +103,30 @@ fn matching<'a>(files: Vec<Tracked<'a>>, source: &Path) -> Outcome<Vec<&'a Path>
     Ok(same)
 }
 
-/// Copy `files` from `source` into `workspace`, as reflinks where the filesystem has them.
-fn copy(files: &[&Path], source: &Path, workspace: &Path) {
+/// The main checkout's ignored files that its `.worktreeinclude` lists, without the files of `tracked`.
+fn included(root: &Path, store: &str, tracked: &HashSet<&Path>) -> Outcome<Vec<PathBuf>> {
+    let patterns = root.join(".worktreeinclude");
+    if !patterns.is_file() {
+        return Ok(Vec::new());
+    }
+    // Every branch's checkout lies in .worktrees, and a search of them all takes seconds.
+    let exclude = format!("--exclude-from={}", patterns.display());
+    let listed = read_in(root, &["git", store, "--work-tree=.", "ls-files", "--others", "--ignored", &exclude, "-z", "--", ".", ":(exclude).worktrees"])?;
+    // The list goes through a file: a pipe that both sides fill would block.
+    let mut names: File = tempfile::tempfile()?;
+    names.write_all(&listed)?;
+    names.rewind()?;
+    let done = Command::new("git").args([store, "--work-tree=.", "check-ignore", "--no-index", "-z", "--stdin"]).current_dir(root).stdin(names).stderr(Stdio::inherit()).output()?;
+    let code = shell_code(done.status);
+    if code > 1 { // 1 says that no file is ignored
+        return Err(refuse(format_args!("`git check-ignore` exited {code}")));
+    }
+    let ignored = done.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| Path::new(OsStr::from_bytes(name)));
+    Ok(ignored.filter(|path| !tracked.contains(path)).map(Path::to_owned).collect())
+}
+
+/// Copy `files` from `source` into `workspace`, as reflinks where the filesystem has them. Return the problem that stopped it.
+fn copy(files: &[impl AsRef<OsStr>], source: &Path, workspace: &Path) -> Result<(), String> {
     for batch in files.chunks(BATCH) {
         let copied = Command::new("cp").args(["-a", "--reflink=auto", "--parents", "-t"]).arg(workspace).arg("--").args(batch).current_dir(source).status();
         let problem = match copied {
@@ -107,9 +134,9 @@ fn copy(files: &[&Path], source: &Path, workspace: &Path) {
             Ok(status) => status.to_string(),
             Err(error) => error.to_string(),
         };
-        eprintln!("new_branch: the copy failed ({problem}); checking out files through jj");
-        return;
+        return Err(problem);
     }
+    Ok(())
 }
 
 pub fn main(arguments: &Arguments) -> Outcome {
@@ -157,11 +184,15 @@ pub fn main(arguments: &Arguments) -> Outcome {
     let source = source.canonicalize()?;
     let store = format!("--git-dir={}", jj(&root, &["git", "root"])?); // the main checkout may have no `.git`
     let tree = read_in(&root, &["git", &store, "ls-tree", "-r", "-z", base])?;
-    let files = matching(regular_files(&tree).ok_or_else(|| refuse("git ls-tree printed an unexpected line"))?, &source)?;
+    let tracked = regular_files(&tree).ok_or_else(|| refuse("git ls-tree printed an unexpected line"))?;
+    let extra = included(&root, &store, &tracked.iter().map(|file| file.path).collect())?;
+    let files = matching(tracked, &source)?;
     let path = workspace.to_str().ok_or_else(|| refuse(format_args!("{} is not UTF-8", workspace.display())))?;
     fs::create_dir_all(parent.join(".worktrees"))?; // `jj workspace add` makes no parent folder
     read_in(&root, &["jj", "--quiet", "workspace", "add", "--sparse-patterns", "empty", "--name", name, "-r", base, path])?;
-    copy(&files, &source, &workspace);
+    if let Err(problem) = copy(&files, &source, &workspace) {
+        eprintln!("new_branch: the copy failed ({problem}); checking out files through jj");
+    }
     hushed_in(&workspace, &["jj", "--quiet", "sparse", "reset"])?; // it warns that it skipped each copied file
     let changes = || read_in(&workspace, &["jj", "diff", "--summary"]);
     if !changes()?.is_empty() {
@@ -170,6 +201,9 @@ pub fn main(arguments: &Arguments) -> Outcome {
     let leftover = changes()?;
     if !leftover.is_empty() {
         return Err(refuse(format_args!("{path} starts with edits it should not have:\n{}", String::from_utf8_lossy(&leftover).trim())));
+    }
+    if let Err(problem) = copy(&extra, &root, &workspace) {
+        eprintln!("new_branch: the workspace lacks some files that .worktreeinclude lists: the copy failed ({problem})");
     }
     fs::create_dir_all(workspace.join(".scratch"))?; // untracked, so a fresh workspace lacks it and a redirect into it fails
     if let (Some(owner), Some(purpose)) = (owner, purpose) {
