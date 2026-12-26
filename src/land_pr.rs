@@ -66,8 +66,8 @@ fn github_remote() -> Outcome<String> {
     }
 }
 
-/// Whether a Julia channel lands changes without a Corset record: an explicit version at or above 1.14, or `fork`, a
-/// patched 1.14. Corset does not load on 1.14; remove this waiver when it does.
+/// Waive the Corset record for `fork` or an explicit Julia version at or above 1.14.
+/// Remove the waiver when Corset loads on Julia 1.14.
 pub fn waives_corset(channel: &str) -> bool {
     if channel == "fork" {
         return true;
@@ -392,7 +392,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_julia_channel_waives_corset_from_1_14() {
+    fn a_julia_channel_waives_corset_for_fork_or_versions_from_1_14() {
         for channel in ["1.14", "1.14.0", "1.20", "2", "2.0", "10.1.3", "fork"] {
             assert!(waives_corset(channel), "{channel}");
         }
