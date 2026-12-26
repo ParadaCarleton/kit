@@ -109,9 +109,14 @@ struct Landing {
 
 impl Rebase {
     /// Rebase the branch of `revision` onto main.
-    fn run(revision: &str, base: &str) -> Outcome<Self> {
+    fn run(revision: &str, base: &str, on_main: bool) -> Outcome<Self> {
         let rebase = Self { before: read(&["jj", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?, token: token("land-pr") };
-        show(&["jj", "rebase", "-b", revision, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
+        let source = if on_main {
+            revision.to_owned()
+        } else {
+            format!("{revision} | exactly(({}) ~ @, 0)", work_to_keep(base, revision))
+        };
+        show(&["jj", "rebase", "-b", &source, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
         Ok(rebase)
     }
 
@@ -218,12 +223,15 @@ fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
     Ok(moved.is_ok())
 }
 
-/// The workspaces with work of their own above the branch, one line each: `jj rebase` moves every descendant, whoever owns
-/// it. An empty working copy right on the branch holds nothing, so it may move along.
-fn work_above(heads: &Heads) -> Outcome<String> {
-    let Heads { base, branch, .. } = heads;
+/// Select working copies above the branch that a rebase must preserve.
+fn work_to_keep(base: &str, branch: &str) -> String {
     let resting = format!(r#"({branch}+ & empty() & description(exact:""))"#);
-    log(&format!("(({base}..{branch}):: ~ ::{branch} ~ {resting}) & working_copies() ~ @"), r#"working_copies ++ "\n""#)
+    format!("(({base}..{branch}):: ~ ::{branch} ~ {resting}) & working_copies()")
+}
+
+/// List the other workspaces with work above the branch.
+fn work_above(heads: &Heads) -> Outcome<String> {
+    log(&format!("({}) ~ @", work_to_keep(&heads.base, &heads.branch)), r#"working_copies ++ "\n""#)
 }
 
 /// Move the bookmark, and this workspace when it stands on the branch, from the commit `old` to `new`.
@@ -259,11 +267,11 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
     let on_main = !log(&format!("{branch} & {base}::"), "commit_id")?.is_empty();
     let workspaces = if on_main { String::new() } else { work_above(heads)? };
     if workspaces.is_empty() {
-        return rebase_and_push(heads, git_directory, remote, bookmark);
+        return rebase_and_push(heads, git_directory, remote, bookmark, on_main);
     }
     let copy = copy_branch(heads, bookmark)?;
     let copied = Heads { operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
-    match rebase_and_push(&copied, git_directory, remote, bookmark) {
+    match rebase_and_push(&copied, git_directory, remote, bookmark, false) {
         Ok(landing) => {
             for workspace in workspaces.lines() {
                 println!("land-pr: {workspace} keeps its commits on the old branch. Its owner moves them: jj rebase -s 'roots({branch}..@)' -d main");
@@ -281,11 +289,10 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
 }
 
 /// Rebase the branch onto main with everything above it, check it, push it to the branch and return its new commit.
-fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
+fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str, on_main: bool) -> Outcome<String> {
     let Heads { operation, base, branch: revision, published } = heads;
     let remote_bookmark = format!("{bookmark}@{remote}");
-    let on_main = !log(&format!("{revision} & {base}::"), "commit_id")?.is_empty();
-    let rebase = Rebase::run(revision, base)?;
+    let rebase = Rebase::run(revision, base, on_main)?;
     let candidate = if on_main {
         Landing { operation: operation.clone(), commit: revision.clone() }
     } else {

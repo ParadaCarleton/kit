@@ -28,6 +28,12 @@ esac
 JJ = """#!/bin/sh
 case "$*" in
   "git remote list") echo "github https://github.com/owner/name.git"; exit 0 ;;
+  "rebase -b "*)
+    if [ -f "$STUB/late-stack" ]; then
+      "$REAL_JJ" workspace add --name late -r feature "$STUB/late" || exit 9
+      (cd "$STUB/late" && printf '%s\\n' late > late.md && "$REAL_JJ" status >/dev/null &&
+        "$REAL_JJ" log --no-graph -r @ -T commit_id > "$STUB/late-head") || exit 9
+    fi ;;
   "--ignore-working-copy op log --no-graph -n 1 -T id")
     if [ "$MERGE_ON_RECHECK" = 1 ] && [ "$(cat "$STUB/races")" = 1 ] && [ ! -e "$STUB/merged" ]; then
       touch "$STUB/merged" || exit 9
@@ -188,6 +194,22 @@ def test_land_pr_stops_retrying_if_the_pr_is_retargeted(tmp_path: Path) -> None:
     assert "PR 306 targets stack-base; land stack-base first" in landing.run.stderr
     assert landing.main_subjects == ["other 0", "start"]
     assert landing.remote_head == landing.validated_head
+
+
+def test_land_pr_checks_for_late_work_inside_the_rebase(tmp_path: Path) -> None:
+    def prepare(run: Callable[..., str]) -> None:
+        (tmp_path / "other/other.md").write_text("other\n")
+        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
+            run("git", *words, folder=tmp_path / "other")
+        (tmp_path / "late-stack").touch()
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    assert landing.run.returncode != 0 and "expected 0 revisions" in landing.run.stderr, landing.run.stderr
+    assert landing.remote_head == landing.validated_head
+    assert landing.main_subjects == ["other", "start"]
+    head = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=tmp_path / "late",
+                          env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+    assert head.stdout == (tmp_path / "late-head").read_text()
 
 
 @pytest.mark.parametrize("other_file", ["other.md", "feature.md"])

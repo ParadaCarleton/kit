@@ -186,7 +186,7 @@ def test_land_pr_waits_for_a_slow_merged_state(tmp_path: Path) -> None:
     result, calls, polls = land(tmp_path, merged_at=10, edited=False)
     assert result.returncode == 0, result.stderr
     assert polls == 10
-    assert any(call.startswith(f"rebase -b {'a' * 40} -d abcd1234 --config ") for call in calls)
+    assert any(call.startswith(f"rebase -b {'a' * 40} | exactly(") and " -d abcd1234 --config " in call for call in calls)
     assert BRANCH_DELETE in calls
     assert any(call.startswith("new exactly(main ") for call in calls)
     assert not any(call.startswith("rebase -r @") for call in calls)
@@ -415,7 +415,7 @@ def test_land_pr_rebases_the_validated_commit(tmp_path: Path) -> None:
     result, calls, _ = land(tmp_path, merged_at=1, edited=False, expected_head=expected,
                             live_head=expected, local_head=expected, fetched_head=expected)
     assert result.returncode == 0, result.stderr
-    assert any(call.startswith(f"rebase -b {expected} -d abcd1234 --config land-pr.rebase-token=") for call in calls)
+    assert any(call.startswith(f"rebase -b {expected} | exactly(") and " -d abcd1234 --config land-pr.rebase-token=" in call for call in calls)
     assert MAIN_PUSH in calls
     assert f"git-direct --git-dir=/repo/.git push --force-with-lease=refs/heads/feature:{expected} github rebased:refs/heads/feature" in calls
     assert "git push --remote github -b feature" not in calls[: calls.index(MAIN_PUSH)]
