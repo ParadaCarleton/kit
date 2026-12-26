@@ -175,7 +175,7 @@ fn check_records(pr: &str, headers: &str, revision: &str, base: &str) -> Outcome
         "-T", r#"source.path() ++ "\n" ++ target.path() ++ "\n""#,
     ])?;
     if has_line(&paths, "^[^/]+/(src|ext)/") && !waives_corset(&julia_channel(base)?) && !has_line(headers, r"^Corset:[ \t]*\S") {
-        return Err(refuse(format!("PR {pr} changes a package's src or ext and has no comment starting `Corset:` that names its check; nothing changed")));
+        return Err(refuse(format!("PR {pr} changes a package's src or ext and has no comment starting `Corset:` that names its check")));
     }
     Ok(())
 }
@@ -307,6 +307,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         if commit_at(&heads.operation, &format!("{} & {}::", heads.base, previous.base))? != heads.base {
             return Err(refuse(format!("main on {remote} was rewritten during the landing. {rerun}")));
         }
+        check_records(pr, &headers, &heads.branch, &heads.base)?;
         races += 1;
         println!("land-pr: another push reached main first; rebasing PR {pr} again");
     };
