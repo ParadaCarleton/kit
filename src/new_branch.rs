@@ -241,9 +241,8 @@ pub fn main(arguments: &Arguments) -> Outcome {
     }
     let workspace_extras = ignored(&workspace, &store, &vacant_paths)?;
     if !workspace_extras.is_empty() {
-        if let Err(problem) = copy(&workspace_extras, &root, &workspace) {
-            eprintln!("new_branch: the workspace lacks some files that .worktreeinclude lists: the copy failed ({problem})");
-        }
+        copy(&workspace_extras, &root, &workspace)
+            .map_err(|problem| refuse(format_args!("could not finish copying files listed by .worktreeinclude into {path}: {problem}")))?;
         check_clean()?;
     }
     fs::create_dir_all(workspace.join(".scratch"))?; // untracked, so a fresh workspace lacks it and a redirect into it fails

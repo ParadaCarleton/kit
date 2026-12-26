@@ -175,14 +175,16 @@ def test_a_new_workspace_gets_its_own_copy_of_the_listed_ignored_files(tmp_path:
     assert (r.root / "downloads/with space.csv").read_text() == "downloads/with space.csv"
 
 
-def test_a_failed_copy_of_the_listed_files_is_reported(repository: Repository) -> None:
+def test_a_failed_copy_of_listed_files_refuses_to_publish_the_workspace(repository: Repository) -> None:
     (repository.root / ".worktreeinclude").write_text("/build/*\n")
     (repository.root / "build").mkdir()
     (repository.root / "build/output").write_text("ignored\n")
     (repository.tools / "cp").write_text("#!/bin/sh\nexit 1\n")
     (repository.tools / "cp").chmod(0o755)
     done = repository.tool("new_branch", "feature", *ROW)
-    assert done.returncode == 0 and "lacks some files that .worktreeinclude lists" in done.stderr
+    assert done.returncode != 0 and done.stdout == ""
+    assert "could not finish copying files listed by .worktreeinclude" in done.stderr
+    assert not (repository.root / "branches.tsv").exists()
 
 
 def test_a_broad_include_keeps_workspace_metadata_separate(repository: Repository) -> None:
