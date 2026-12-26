@@ -137,7 +137,9 @@ fn ignored(checkout: &Path, store: &str, paths: &[u8]) -> Outcome<Vec<PathBuf>> 
     if code > 1 { // 1 says that no file is ignored
         return Err(refuse(format_args!("`git check-ignore` exited {code}")));
     }
-    let ignored = done.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| Path::new(OsStr::from_bytes(name)));
+    let ignored = done.stdout.split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty() && !name.ends_with(b"/"))
+        .map(|name| Path::new(OsStr::from_bytes(name)));
     Ok(ignored.map(Path::to_owned).collect())
 }
 
@@ -160,7 +162,8 @@ fn vacant(workspace: &Path, relative: &Path) -> Outcome<bool> {
 /// Copy `files` from `source` into `workspace`, as reflinks where the filesystem has them. Return the problem that stopped it.
 fn copy(files: &[impl AsRef<OsStr>], source: &Path, workspace: &Path) -> Result<(), String> {
     for batch in files.chunks(BATCH) {
-        let copied = Command::new("cp").args(["-a", "--reflink=auto", "--parents", "-t"]).arg(workspace).arg("--").args(batch).current_dir(source).status();
+        let copied = Command::new("cp").args(["--no-dereference", "--preserve=all", "--reflink=auto", "--parents", "-t"])
+            .arg(workspace).arg("--").args(batch).current_dir(source).status();
         let problem = match copied {
             Ok(status) if status.success() => continue,
             Ok(status) => status.to_string(),

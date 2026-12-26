@@ -258,3 +258,17 @@ def test_bad_include_file_is_reported_before_workspace_creation(repository: Repo
     assert str(include) in done.stderr
     assert not repository.path("feature").exists()
     assert "feature" not in workspaces(repository)
+
+
+def test_a_listed_directory_does_not_copy_an_embedded_repository(repository: Repository) -> None:
+    r = repository
+    (r.root / ".worktreeinclude").write_text("/build/\n")
+    build = r.root / "build"
+    build.mkdir()
+    embedded = build / "vendor"
+    r.jj("git", "init", "--colocate", str(embedded))
+    (embedded / "source.txt").write_text("vendored repository\n")
+    (build / "output.txt").write_text("ordinary ignored file\n")
+    workspace = made(r, "feature", *ROW)
+    assert not (workspace / "build/vendor").exists()
+    assert (workspace / "build/output.txt").read_text() == "ordinary ignored file\n"
