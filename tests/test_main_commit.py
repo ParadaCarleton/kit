@@ -225,8 +225,10 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     assert done.returncode == 0, done.stderr
     assert "recovering edits from" in done.stderr
     assert main_files(repo, env) == {"base.md", "board.md"}
-    left = run(["jj", "diff", "--name-only", "-r", f"change_id({checkout}) ~ ::main"], repo, env).stdout.split()
-    assert left == ["plan.md"]
+    assert not run(["jj", "log", "-r", "divergent()", "--no-graph", "-T", "commit_id"], repo, env).stdout
+    left = run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", 'change_id ++ "\\n"'], repo, env).stdout.split()
+    assert len(left) == 1
+    assert left != [checkout]
 
 
 def test_it_asks_which_edits_to_recover_from_two_divergent_copies(

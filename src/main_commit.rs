@@ -203,6 +203,19 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
     quiet(&["jj", "--ignore-working-copy", "git", "import"])
 }
 
+/// Give each leftover divergent copy of the landed commit its own change id. Such a copy holds edits to files that this run
+/// did not name. With a shared id, main holds a divergent change, and a tool that reads change ids refuses it.
+fn separate_copies(target: &str) -> Outcome {
+    let change = read(&["jj", "--ignore-working-copy", "log", "-r", target, "--no-graph", "-T", "change_id"])?;
+    let unowned = format!("(change_id({change}) ~ {target}) & heads(all()) ~ (bookmarks() | remote_bookmarks() | tags() | working_copies())");
+    let copies = read(&["jj", "--ignore-working-copy", "log", "-r", &unowned, "--no-graph", "-T", r#"commit_id ++ "\n""#])?;
+    for copy in copies.lines().filter(|line| !line.is_empty()) {
+        eprintln!("main-commit: {copy} keeps other files' edits under a new change id");
+        quiet(&["jj", "--ignore-working-copy", "metaedit", "--update-change-id", copy])?;
+    }
+    Ok(())
+}
+
 fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
     quiet(&["jj", "git", "fetch", "--remote", "github"])?;
     let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
@@ -221,5 +234,6 @@ fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
     let target = commit_files(message, &files, progress)?;
     progress.unpushed = Some(target.clone());
     check_commit(&target, &base, &files)?;
-    push(&target, progress)
+    push(&target, progress)?;
+    separate_copies(&target)
 }
