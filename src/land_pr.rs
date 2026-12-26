@@ -33,6 +33,15 @@ fn field(pr: &str, name: &str, query: &str) -> Outcome<String> {
     read(&["gh", "pr", "view", pr, "--json", name, "-q", query])
 }
 
+/// Require the PR to target main.
+fn check_main_target(pr: &str) -> Outcome {
+    let base = field(pr, "baseRefName", ".baseRefName")?;
+    if base != "main" {
+        return Err(refuse(format!("PR {pr} targets {base}; land {base} first")));
+    }
+    Ok(())
+}
+
 /// `owner/name` of a GitHub remote URL in lower case.
 fn github_name(url: &str) -> Option<String> {
     let (authority, name) = if let Some((_, address)) = url.split_once("://") {
@@ -261,10 +270,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     }
     let remote = github_remote()?;
     let remote = remote.as_str();
-    let base = field(pr, "baseRefName", ".baseRefName")?;
-    if base != "main" {
-        return Err(refuse(format!("PR {pr} targets {base}; land {base} first")));
-    }
+    check_main_target(pr)?;
     match field(pr, "isCrossRepository", ".isCrossRepository")?.as_str() {
         "false" => {}
         "true" => return Err(refuse(format!("PR {pr} comes from a fork; land-pr requires a branch in the base repository"))),
@@ -310,6 +316,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         if commit_at(&heads.operation, &format!("{} & {}::", heads.base, previous.base))? != heads.base {
             return Err(refuse(format!("main on {remote} was rewritten during the landing. {rerun}")));
         }
+        check_main_target(pr)?;
         check_records(pr, &headers, &heads.branch, &heads.base)?;
         races += 1;
         println!("land-pr: another push reached main first; rebasing PR {pr} again");

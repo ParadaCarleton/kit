@@ -12,7 +12,8 @@ LAND_PR = Path(__file__).resolve().parents[1] / "target/links/land-pr"
 
 GH = """#!/bin/sh
 case "$*" in
-  *baseRefName*) echo main ;;
+  *baseRefName*)
+    if [ "$RETARGET" = 1 ] && [ "$(cat "$STUB/races")" = 1 ]; then echo stack-base; else echo main; fi ;;
   *isCrossRepository*) echo false ;;
   *headRefName*) echo feature ;;
   *headRefOid*) "$REAL_GIT" --git-dir="$SERVER" rev-parse feature ;;
@@ -46,7 +47,7 @@ case "$*" in *:refs/heads/main)
     (
       cd "$STUB/other" && "$REAL_GIT" pull -q || exit 9
       if [ "$REWRITE_MAIN" = 1 ]; then "$REAL_GIT" reset -q --hard HEAD^ || exit 9; fi
-      printf '%s\n' "${OTHER_CONTENT:-$count}" > "$OTHER_FILE" && "$REAL_GIT" add . && "$REAL_GIT" commit -qm "other $count" || exit 9
+      printf '%s\\n' "${OTHER_CONTENT:-$count}" > "$OTHER_FILE" && "$REAL_GIT" add . && "$REAL_GIT" commit -qm "other $count" || exit 9
       if [ "$REWRITE_MAIN" = 1 ]; then "$REAL_GIT" push -q --force origin main; else "$REAL_GIT" push -q origin main; fi
     ) || exit 9
     if [ "$MOVE_FEATURE" = 1 ]; then
@@ -69,7 +70,7 @@ class Landing:
 
 def land(
     tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
-    merge_on_recheck: bool = False,
+    merge_on_recheck: bool = False, retarget: bool = False,
 ) -> Landing:
     """Land a PR while `races` pushes of `other_file` win."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
@@ -82,7 +83,7 @@ def land(
                                 "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races),
                                 "OTHER_FILE": other_file, "REWRITE_MAIN": "1" if rewrite_main else "0",
                                 "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else "", "MOVE_FEATURE": "1" if move_feature else "0",
-                                "MERGE_ON_RECHECK": "1" if merge_on_recheck else "0"}
+                                "MERGE_ON_RECHECK": "1" if merge_on_recheck else "0", "RETARGET": "1" if retarget else "0"}
 
     def run(*command: str, folder: Path = tmp_path) -> str:
         return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
@@ -177,3 +178,11 @@ def test_land_pr_finishes_if_another_session_lands_the_commit_before_retry(tmp_p
     assert sorted(landing.main_subjects[1:]) == ["feature", "other 0", "start"]
     assert "rebasing PR 306 again" not in landing.run.stdout
     assert landing.remote_head == ""
+
+
+def test_land_pr_stops_retrying_if_the_pr_is_retargeted(tmp_path: Path) -> None:
+    landing = land(tmp_path, 1, "other.md", retarget=True)
+    assert landing.run.returncode == 1, landing.run.stderr
+    assert "PR 306 targets stack-base; land stack-base first" in landing.run.stderr
+    assert landing.main_subjects == ["other 0", "start"]
+    assert landing.remote_head == landing.validated_head
