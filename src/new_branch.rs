@@ -105,8 +105,14 @@ fn matching<'a>(files: Vec<Tracked<'a>>, source: &Path) -> Outcome<Vec<&'a Path>
 /// List the main checkout's ignored files that `.worktreeinclude` selects.
 fn included(root: &Path, store: &str) -> Outcome<Vec<PathBuf>> {
     let patterns = root.join(".worktreeinclude");
-    if !patterns.is_file() {
-        return Ok(Vec::new());
+    let inspect_error = |error: io::Error| refuse(format_args!("cannot inspect {}: {error}", patterns.display()));
+    match patterns.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(inspect_error(error)),
+    }
+    if !patterns.metadata().map_err(inspect_error)?.is_file() {
+        return Err(refuse(format_args!("{} is not a file", patterns.display())));
     }
     // Every branch's checkout lies in .worktrees, and a search of them all takes seconds.
     let exclude = format!("--exclude-from={}", patterns.display());

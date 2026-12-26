@@ -244,3 +244,17 @@ def test_ignored_copy_stays_ignored_in_the_requested_revision(repository: Reposi
     assert (workspace / "downloads/kept.csv").read_text() == "already ignored\n"
     assert not (workspace / "downloads/new.csv").exists()
     assert r.jj("diff", "--summary", at=workspace) == ""
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_bad_include_file_is_reported_before_workspace_creation(repository: Repository, dangling: bool) -> None:
+    include = repository.root / ".worktreeinclude"
+    if dangling:
+        include.symlink_to("absent-patterns")
+    else:
+        include.mkdir()
+    done = repository.tool("new_branch", "feature", *ROW)
+    assert done.returncode != 0 and done.stdout == ""
+    assert str(include) in done.stderr
+    assert not repository.path("feature").exists()
+    assert "feature" not in workspaces(repository)
