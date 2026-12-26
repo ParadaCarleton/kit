@@ -204,7 +204,9 @@ def test_jjs_main_never_leads_gits(workspace: tuple[Path, dict[str, str]], tmp_p
         assert pairs[-1][0] == pairs[-1][1]
 
 
-@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup", "immutable leftover", "cleanup fails"])
+@pytest.mark.parametrize("ownership", [
+    "orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup", "remote tag during cleanup", "immutable leftover", "cleanup fails",
+])
 def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     workspace: Workspace, tmp_path: Path, ownership: str,
 ) -> None:
@@ -225,11 +227,23 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     if ownership == "immutable leftover":
         with Path(env["JJ_CONFIG"]).open("a") as config:
             config.write('\n[revset-aliases]\n"immutable_heads()" = \'builtin_immutable_heads() | (files("plan.md") ~ files("board.md"))\'\n')
+    if ownership == "remote tag during cleanup":
+        with Path(env["JJ_CONFIG"]).open("a") as config:
+            config.write('\n[revset-aliases]\n"immutable_heads()" = "trunk()"\n')
     tool_env = env
     if ownership.endswith("during cleanup"):
         leftover = shlex.quote(f"exactly(change_id({checkout}) ~ ::main, 1)")
-        command = "bookmark create keep-copy" if ownership.startswith("bookmarked") else "abandon"
-        race = f'if [ "$2" = metaedit ]; then "$TOOL" --ignore-working-copy {command} -r {leftover} || exit; fi\nexec "$TOOL" "$@"'
+        if ownership.startswith("remote tag"):
+            claim = (
+                f'copy=$("$TOOL" --ignore-working-copy log --no-graph -T commit_id -r {leftover}) || exit\n'
+                'store=$("$TOOL" --ignore-working-copy git root) || exit\n'
+                'git --git-dir="$store" push --quiet github "$copy:refs/tags/saved-copy" || exit\n'
+                '"$TOOL" --ignore-working-copy git fetch --remote github --tag saved-copy || exit'
+            )
+        else:
+            command = "bookmark create keep-copy" if ownership.startswith("bookmarked") else "abandon"
+            claim = f'"$TOOL" --ignore-working-copy {command} -r {leftover} || exit'
+        race = f'if [ "$2" = metaedit ]; then\n{claim}\nfi\nexec "$TOOL" "$@"'
         tool_env = wrap("jj", race, tmp_path / "race", env)
     if ownership == "cleanup fails":
         fail_metaedit = 'if [ "$2" = metaedit ]; then exit 7; fi\nexec "$TOOL" "$@"'
@@ -256,6 +270,10 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
         if ownership.startswith("bookmarked"):
             assert run(["jj", "log", "-r", "keep-copy", "--no-graph", "-T", "change_id"], repo, env).stdout == checkout
             assert run(["jj", "file", "show", "-r", "keep-copy", "plan.md"], repo, env).stdout == "another session's\n"
+        elif ownership.startswith("remote tag"):
+            tagged = run(["jj", "log", "-r", 'exactly(remote_tags(exact:saved-copy) ~ tags(), 1)', "--no-graph", "-T", "change_id"], repo, env)
+            assert tagged.returncode == 0 and tagged.stdout == checkout, tagged.stderr
+            assert "The revset has fewer than the expected 1 revisions" in done.stderr
         else:
             assert not run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", "commit_id"], repo, env).stdout
         return

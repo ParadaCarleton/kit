@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 const LOCK_SECONDS: u64 = 300;
 const USAGE: &str = "usage: main-commit MESSAGE PATH...";
-const UNOWNED_HEADS: &str = "visible_heads() ~ (bookmarks() | remote_bookmarks() | tags() | working_copies())";
+const UNOWNED_HEADS: &str =
+    r#"visible_heads() ~ (bookmarks() | remote_bookmarks(remote="*") | tags() | remote_tags(remote="*") | working_copies())"#;
 
 /// What the last line of a failed run must say.
 #[derive(Default)]
