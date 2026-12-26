@@ -239,10 +239,14 @@ fn work_above(heads: &Heads) -> Outcome<String> {
         r#"working_copies.filter(|workspace| !workspace.current_workspace()).map(|workspace| workspace.name() ++ "@\n").join("")"#)
 }
 
-/// Move the bookmark, and this workspace when it stands on the branch, from the commit `old` to `new`.
-fn repoint(bookmark: &str, old: &str, new: &str) -> Outcome {
+/// Move the bookmark from `old` to `new`.
+fn move_bookmark(bookmark: &str, old: &str, new: &str) -> Outcome {
     // The revision is one commit only while the bookmark still names `old`.
-    quiet(&["jj", "bookmark", "set", bookmark, "--allow-backwards", "-r", &format!("exactly({new} | ({bookmark} ~ {old}), 1)")])?;
+    quiet(&["jj", "bookmark", "set", bookmark, "--allow-backwards", "-r", &format!("exactly({new} | ({bookmark} ~ {old}), 1)")])
+}
+
+/// Move this workspace from `old` to `new` when it has no work beyond the branch.
+fn move_resting_workspace(old: &str, new: &str) -> Outcome {
     let head = log(&format!("@ & ({old} | {})", resting_on(old)), "commit_id")?;
     if !head.is_empty() {
         // A new working copy moves only this workspace. Rewriting its old commit could move another workspace as well.
@@ -252,8 +256,8 @@ fn repoint(bookmark: &str, old: &str, new: &str) -> Outcome {
     Ok(())
 }
 
-/// Copy the branch beside itself, move the bookmark to the copy and return the copy's head. Other work stays on the old commits.
-fn copy_branch(heads: &Heads, bookmark: &str) -> Outcome<String> {
+/// Copy the branch beside itself and return the copy's head.
+fn copy_branch(heads: &Heads) -> Outcome<String> {
     let Heads { base, branch, .. } = heads;
     let token = token("land-pr-copy");
     quiet(&["jj", "duplicate", &format!("{base}..{branch}"),
@@ -262,9 +266,7 @@ fn copy_branch(heads: &Heads, bookmark: &str) -> Outcome<String> {
     let lookup = format!(r#"if({}, id ++ "\n")"#, carries(&token));
     let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", RECENT_OPERATIONS, "-T", &lookup])?;
     let operation = operations.lines().next().ok_or_else(|| refuse("could not identify the copy of the branch; inspect the operation log before retrying"))?;
-    let copy = commit_at(operation, "exactly(heads(all() ~ at_operation(@-, all())), 1)")?;
-    repoint(bookmark, branch, &copy)?;
-    Ok(copy)
+    commit_at(operation, "exactly(heads(all() ~ at_operation(@-, all())), 1)")
 }
 
 /// Rebase the PR's branch onto main, push it and return its new commit. When another workspace has work above the branch,
@@ -276,9 +278,12 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
     if workspaces.is_empty() {
         return rebase_and_push(heads, git_directory, remote, bookmark, on_main);
     }
-    let copy = copy_branch(heads, bookmark)?;
+    let copy = copy_branch(heads)?;
+    move_bookmark(bookmark, branch, &copy)?;
     let copied = Heads { operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
-    match rebase_and_push(&copied, git_directory, remote, bookmark, false) {
+    let pushed = move_resting_workspace(branch, &copy)
+        .and_then(|()| rebase_and_push(&copied, git_directory, remote, bookmark, false));
+    match pushed {
         Ok(landing) => {
             for workspace in workspaces.lines() {
                 println!("land-pr: {workspace} keeps its commits on the old branch. Its owner moves them: jj rebase -s 'roots({branch}..@)' -d main");
@@ -287,8 +292,15 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
         }
         Err(failure) => {
             // A reverted rebase leaves the bookmark on the copy. A rerun needs it on the validated head.
-            if log(&format!("{bookmark} & {copy}"), "commit_id").is_ok_and(|commit| !commit.is_empty()) {
-                repoint(bookmark, &copy, branch)?;
+            let restore = || -> Outcome {
+                if !log(&format!("{bookmark} & {copy}"), "commit_id")?.is_empty() {
+                    move_bookmark(bookmark, &copy, branch)?;
+                    move_resting_workspace(&copy, branch)?;
+                }
+                Ok(())
+            };
+            if let Err(recovery) = restore() {
+                eprintln!("land-pr: could not restore the original checkout of {bookmark} at {branch}: {recovery}");
             }
             Err(failure)
         }

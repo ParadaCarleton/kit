@@ -28,6 +28,7 @@ esac
 JJ = """#!/bin/sh
 case "$*" in
   "git remote list") echo "github https://github.com/owner/name.git"; exit 0 ;;
+  "new "*) if [ -f "$STUB/refuse-move" ]; then exit 7; fi ;;
   "rebase -b "*)
     if [ -f "$STUB/late-stack" ]; then
       "$REAL_JJ" workspace add --name late -r feature "$STUB/late" || exit 9
@@ -261,8 +262,8 @@ def test_land_pr_preserves_unsnapshotted_edits_in_another_workspace(tmp_path: Pa
     assert (stacked / "edit.md").read_text() == "unsnapshotted\n"
 
 
-@pytest.mark.parametrize("other_file", ["other.md", "feature.md"])
-def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str) -> None:
+@pytest.mark.parametrize(("other_file", "move_fails"), [("other.md", False), ("feature.md", False), ("other.md", True)])
+def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str, move_fails: bool) -> None:
     """Regression: the rebase of a landing moved the commits of 6 other workspaces, two of them into conflicts."""
     def jj(*words: str, folder: str = "stacked") -> str:
         environment = os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}
@@ -284,12 +285,18 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         (tmp_path / "other" / other_file).write_text("other\n")
         for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
             run("git", *words, folder=tmp_path / "other")
+        if move_fails:
+            (tmp_path / "refuse-move").touch()
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
     after = jj("log", "--no-graph", "-r", f"{landing.validated_head}..@", "-T", 'commit_id ++ "\\n"')
     assert after == before["stacked"]
     assert jj("log", "--no-graph", "-r", "stacked", "-T", "commit_id") in after
-    if other_file == "feature.md":
+    if move_fails:
+        assert landing.run.returncode == 7 and "kit: `jj new` exited 7" in landing.run.stderr, landing.run.stderr
+        assert landing.remote_head == landing.validated_head and landing.main_subjects == ["other", "start"]
+        assert jj("log", "--no-graph", "-r", "feature", "-T", "commit_id") == landing.validated_head
+    elif other_file == "feature.md":
         assert landing.run.returncode == 1 and "conflicts in" in landing.run.stderr and landing.main_subjects == ["other", "start"], landing.run.stderr
         assert jj("log", "--no-graph", "-r", "feature", "-T", "commit_id") == landing.validated_head
     else:
