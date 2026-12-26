@@ -204,7 +204,7 @@ def test_jjs_main_never_leads_gits(workspace: tuple[Path, dict[str, str]], tmp_p
         assert pairs[-1][0] == pairs[-1][1]
 
 
-@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup"])
+@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup", "immutable leftover"])
 def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     workspace: Workspace, tmp_path: Path, ownership: str,
 ) -> None:
@@ -222,6 +222,9 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     if ownership == "bookmarked":
         copy = f"exactly(change_id({checkout}) ~ @, 1)"
         assert run(["jj", "bookmark", "create", "keep-copy", "-r", copy], repo, env).returncode == 0
+    if ownership == "immutable leftover":
+        with Path(env["JJ_CONFIG"]).open("a") as config:
+            config.write('\n[revset-aliases]\n"immutable_heads()" = \'builtin_immutable_heads() | (files("plan.md") ~ files("board.md"))\'\n')
     tool_env = env
     if ownership.endswith("during cleanup"):
         leftover = shlex.quote(f"exactly(change_id({checkout}) ~ ::main, 1)")
@@ -247,6 +250,11 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
         return
     assert done.returncode == 0, done.stderr
     assert "recovering edits from" in done.stderr
+    if ownership == "immutable leftover":
+        copy = f"exactly(change_id({checkout}) ~ ::main, 1)"
+        assert run(["jj", "file", "show", "-r", copy, "plan.md"], repo, env).stdout == "another session's\n"
+        assert "under a new change id" not in done.stderr
+        return
     assert not run(["jj", "log", "-r", "divergent()", "--no-graph", "-T", "commit_id"], repo, env).stdout
     left = run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", 'change_id ++ "\\n"'], repo, env).stdout.split()
     assert len(left) == 1

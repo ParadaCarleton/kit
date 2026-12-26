@@ -208,7 +208,7 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
 /// did not name. With a shared id, main holds a divergent change, and a tool that reads change ids refuses it.
 fn separate_copies(target: &str) -> Outcome {
     let change = read(&["jj", "--ignore-working-copy", "log", "-r", target, "--no-graph", "-T", "change_id"])?;
-    let unowned = format!("(change_id({change}) ~ {target}) & ({UNOWNED_HEADS})");
+    let unowned = format!("(change_id({change}) ~ {target}) & ({UNOWNED_HEADS}) & mutable()");
     let copies = read(&["jj", "--ignore-working-copy", "log", "-r", &unowned, "--no-graph", "-T", r#"commit_id ++ "\n""#])?;
     for copy in copies.lines().filter(|line| !line.is_empty()) {
         let revision = format!("exactly({copy} & ({unowned}), 1)");
