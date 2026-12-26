@@ -204,9 +204,9 @@ def test_jjs_main_never_leads_gits(workspace: tuple[Path, dict[str, str]], tmp_p
         assert pairs[-1][0] == pairs[-1][1]
 
 
-@pytest.mark.parametrize("bookmarked", [False, True], ids=["orphan", "bookmarked"])
+@pytest.mark.parametrize("ownership", ["orphan", "bookmarked", "bookmarked during cleanup", "abandoned during cleanup"])
 def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
-    workspace: Workspace, tmp_path: Path, bookmarked: bool,
+    workspace: Workspace, tmp_path: Path, ownership: str,
 ) -> None:
     """Regression: another workspace rewrote the checkout's commit, and jj moved the edits on disk to a divergent copy."""
     repo = workspace.repo
@@ -219,19 +219,34 @@ def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
     assert run(["jj", "describe", "-r", checkout, "-m", "rewritten"], other, env).returncode == 0
     run(["jj", "workspace", "update-stale"], repo, env)
     assert not (repo / "board.md").exists()
-    if bookmarked:
+    if ownership == "bookmarked":
         copy = f"exactly(change_id({checkout}) ~ @, 1)"
         assert run(["jj", "bookmark", "create", "keep-copy", "-r", copy], repo, env).returncode == 0
-    done = run([str(SCRIPT), "board: mine", "board.md"], repo, env)
-    if bookmarked:
+    tool_env = env
+    if ownership.endswith("during cleanup"):
+        leftover = shlex.quote(f"exactly(change_id({checkout}) ~ ::main, 1)")
+        command = "bookmark create keep-copy" if ownership.startswith("bookmarked") else "abandon"
+        race = f'if [ "$2" = metaedit ]; then "$TOOL" --ignore-working-copy {command} -r {leftover} || exit; fi\nexec "$TOOL" "$@"'
+        tool_env = wrap("jj", race, tmp_path / "race", env)
+    done = run([str(SCRIPT), "board: mine", "board.md"], repo, tool_env)
+    if ownership == "bookmarked":
         assert done.returncode == 1, done.stderr
         assert "Could not recover edits" in done.stderr.splitlines()[-1]
         assert run(["jj", "file", "show", "-r", "keep-copy", "board.md"], repo, env).stdout == "mine\n"
         assert main_files(repo, env) == {"base.md"}
         return
+    assert main_files(repo, env) == {"base.md", "board.md"}
+    if ownership.endswith("during cleanup"):
+        assert done.returncode != 0 and "main is pushed" in done.stderr.splitlines()[-1], done.stderr
+        assert "under a new change id" not in done.stderr
+        if ownership.startswith("bookmarked"):
+            assert run(["jj", "log", "-r", "keep-copy", "--no-graph", "-T", "change_id"], repo, env).stdout == checkout
+            assert run(["jj", "file", "show", "-r", "keep-copy", "plan.md"], repo, env).stdout == "another session's\n"
+        else:
+            assert not run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", "commit_id"], repo, env).stdout
+        return
     assert done.returncode == 0, done.stderr
     assert "recovering edits from" in done.stderr
-    assert main_files(repo, env) == {"base.md", "board.md"}
     assert not run(["jj", "log", "-r", "divergent()", "--no-graph", "-T", "commit_id"], repo, env).stdout
     left = run(["jj", "log", "-r", 'files("plan.md")', "--no-graph", "-T", 'change_id ++ "\\n"'], repo, env).stdout.split()
     assert len(left) == 1

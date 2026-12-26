@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const LOCK_SECONDS: u64 = 300;
 const USAGE: &str = "usage: main-commit MESSAGE PATH...";
+const UNOWNED_HEADS: &str = "visible_heads() ~ (bookmarks() | remote_bookmarks() | tags() | working_copies())";
 
 /// What the last line of a failed run must say.
 #[derive(Default)]
@@ -98,7 +99,7 @@ fn recover_edits(files: &[Named], progress: &mut Progress) -> Outcome {
     }
     let Some(copy) = recovery else { return Ok(()) };
     eprintln!("main-commit: recovering edits from {copy}, a divergent copy of this checkout's commit");
-    let source = format!("exactly({copy} & heads(all()) ~ (bookmarks() | remote_bookmarks() | tags() | working_copies()), 1)");
+    let source = format!("exactly({copy} & ({UNOWNED_HEADS}), 1)");
     quiet(&with_filesets(&["jj", "squash", "--from", &source, "--into", "@", "--use-destination-message"], files)).map_err(|_| {
         progress.hint = format!(" Could not recover edits from {copy}. Inspect that commit before retrying.");
         Failure { code: 1, message: None }
@@ -207,11 +208,12 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
 /// did not name. With a shared id, main holds a divergent change, and a tool that reads change ids refuses it.
 fn separate_copies(target: &str) -> Outcome {
     let change = read(&["jj", "--ignore-working-copy", "log", "-r", target, "--no-graph", "-T", "change_id"])?;
-    let unowned = format!("(change_id({change}) ~ {target}) & heads(all()) ~ (bookmarks() | remote_bookmarks() | tags() | working_copies())");
+    let unowned = format!("(change_id({change}) ~ {target}) & ({UNOWNED_HEADS})");
     let copies = read(&["jj", "--ignore-working-copy", "log", "-r", &unowned, "--no-graph", "-T", r#"commit_id ++ "\n""#])?;
     for copy in copies.lines().filter(|line| !line.is_empty()) {
+        let revision = format!("exactly({copy} & ({unowned}), 1)");
+        quiet(&["jj", "--ignore-working-copy", "metaedit", "--update-change-id", &revision])?;
         eprintln!("main-commit: {copy} keeps other files' edits under a new change id");
-        quiet(&["jj", "--ignore-working-copy", "metaedit", "--update-change-id", copy])?;
     }
     Ok(())
 }
