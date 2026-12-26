@@ -66,8 +66,12 @@ fn github_remote() -> Outcome<String> {
     }
 }
 
-/// Whether a Julia channel names an explicit version at or above 1.14, whose changes land without a Corset record.
+/// Whether a Julia channel lands changes without a Corset record: an explicit version at or above 1.14, or `fork`, a
+/// patched 1.14. Corset does not load on 1.14; remove this waiver when it does.
 pub fn waives_corset(channel: &str) -> bool {
+    if channel == "fork" {
+        return true;
+    }
     let parts: Option<Vec<u32>> =
         channel.split('.').map(|part| part.bytes().all(|byte| byte.is_ascii_digit()).then(|| part.parse().ok()).flatten()).collect();
     match parts.as_deref() {
@@ -389,10 +393,10 @@ mod tests {
 
     #[test]
     fn a_julia_channel_waives_corset_from_1_14() {
-        for channel in ["1.14", "1.14.0", "1.20", "2", "2.0", "10.1.3"] {
+        for channel in ["1.14", "1.14.0", "1.20", "2", "2.0", "10.1.3", "fork"] {
             assert!(waives_corset(channel), "{channel}");
         }
-        for channel in ["", "1", "1.13", "1.13.9", "release", "nightly", "1.14.0-rc1", "1.14.", "1.14~x64", "+2"] {
+        for channel in ["", "1", "1.13", "1.13.9", "release", "nightly", "1.14.0-rc1", "1.14.", "1.14~x64", "+2", "fork2"] {
             assert!(!waives_corset(channel), "{channel}");
         }
     }

@@ -507,10 +507,11 @@ def test_land_pr_requires_a_named_corset_check_for_changes_to_package_src_or_ext
     ("julia='1.14.2' # pinned patch", True),
     ('julia = "2.0"', True),
     ('julia = "1.13.4"', False),
-    ('julia = "fork"', False),
+    ('julia = "fork"', True),
+    ('julia = "release"', False),
     ('name = "project"', False),
 ])
-def test_land_pr_waives_corset_only_for_explicit_newer_julia_versions(
+def test_land_pr_waives_corset_only_for_newer_julia_versions_and_the_fork(
     tmp_path: Path, warmd_toml: str, skip_corset: bool,
 ) -> None:
     result, calls, _ = land(tmp_path, merged_at=1, edited=False, paths="Package/src/a.jl\n",
