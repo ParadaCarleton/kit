@@ -33,8 +33,12 @@ case "$*" in *:refs/heads/main)
   count=$(cat "$STUB/races")
   if [ "$count" -lt "$RACES" ]; then
     echo $((count + 1)) > "$STUB/races"
-    (cd "$STUB/other" && "$REAL_GIT" pull -q && echo "$count" > "$OTHER_FILE" && "$REAL_GIT" add . &&
-      "$REAL_GIT" commit -qm "other $count" && "$REAL_GIT" push -q origin main) || exit 9
+    (
+      cd "$STUB/other" && "$REAL_GIT" pull -q || exit 9
+      if [ "$REWRITE_MAIN" = 1 ]; then "$REAL_GIT" reset -q --hard HEAD^ || exit 9; fi
+      echo "$count" > "$OTHER_FILE" && "$REAL_GIT" add . && "$REAL_GIT" commit -qm "other $count" || exit 9
+      if [ "$REWRITE_MAIN" = 1 ]; then "$REAL_GIT" push -q --force origin main; else "$REAL_GIT" push -q origin main; fi
+    ) || exit 9
   fi ;;
 esac
 exec "$REAL_GIT" "$@"
@@ -48,7 +52,7 @@ class Landing:
     main_subjects: list[str]
 
 
-def land(tmp_path: Path, races: int, other_file: str) -> Landing:
+def land(tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False) -> Landing:
     """Land a PR that adds `feature.md` while `races` pushes of `other_file` win."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
     config = tmp_path / "gitconfig"
@@ -57,7 +61,8 @@ def land(tmp_path: Path, races: int, other_file: str) -> Landing:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     environment = os.environ | {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "JJ_CONFIG": str(tmp_path / "jj.toml"),
-                                "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races), "OTHER_FILE": other_file}
+                                "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races),
+                                "OTHER_FILE": other_file, "REWRITE_MAIN": "1" if rewrite_main else "0"}
 
     def run(*command: str, folder: Path = tmp_path) -> str:
         return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
@@ -67,6 +72,10 @@ def land(tmp_path: Path, races: int, other_file: str) -> Landing:
     (tmp_path / "other/start.md").write_text("start\n")
     run(git, "add", ".", folder=tmp_path / "other")
     run(git, "commit", "-qm", "start", folder=tmp_path / "other")
+    if rewrite_main:
+        (tmp_path / "other/withdrawn.md").write_text("withdrawn\n")
+        run(git, "add", "withdrawn.md", folder=tmp_path / "other")
+        run(git, "commit", "-qm", "withdrawn", folder=tmp_path / "other")
     run(git, "push", "-q", "origin", "main", folder=tmp_path / "other")
     run("jj", "git", "clone", "--colocate", "--remote", "github", str(server), "main-checkout")
     run("jj", "workspace", "add", "../work", folder=tmp_path / "main-checkout")
@@ -107,5 +116,13 @@ def test_land_pr_stops_when_the_push_that_won_conflicts(tmp_path: Path) -> None:
     landing = land(tmp_path, 1, "feature.md")
     assert landing.run.returncode == 1
     assert "conflicts in" in landing.run.stderr
+    assert landing.main_subjects == ["other 0", "start"]
+    assert landing.remote_head
+
+
+def test_land_pr_does_not_restore_commits_withdrawn_from_main(tmp_path: Path) -> None:
+    landing = land(tmp_path, 1, "other.md", rewrite_main=True)
+    assert landing.run.returncode == 1, landing.run.stderr
+    assert "main on github was rewritten" in landing.run.stderr
     assert landing.main_subjects == ["other 0", "start"]
     assert landing.remote_head

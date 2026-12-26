@@ -304,6 +304,9 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
         if heads.branch != landing || heads.published != landing {
             return Err(refuse(format!("another push reached main first, and {bookmark} moved too. {rerun}")));
         }
+        if commit_at(&heads.operation, &format!("{} & {}::", heads.base, previous.base))? != heads.base {
+            return Err(refuse(format!("main on {remote} was rewritten during the landing. {rerun}")));
+        }
         races += 1;
         println!("land-pr: another push reached main first; rebasing PR {pr} again");
     };
