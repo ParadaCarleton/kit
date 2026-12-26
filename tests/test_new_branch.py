@@ -183,3 +183,18 @@ def test_a_failed_copy_of_the_listed_files_is_reported(repository: Repository) -
     (repository.tools / "cp").chmod(0o755)
     done = repository.tool("new_branch", "feature", *ROW)
     assert done.returncode == 0 and "lacks some files that .worktreeinclude lists" in done.stderr
+
+
+def test_a_broad_include_keeps_workspace_metadata_separate(repository: Repository) -> None:
+    r = repository
+    ignore = r.root / ".gitignore"
+    ignore.write_text(ignore.read_text() + "/.jj/\n")
+    (r.root / ".worktreeinclude").write_text("*\n")
+    r.jj("commit", "-m", "lists")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    marker = r.root / ".jj/only-in-main"
+    marker.write_text("main metadata\n")
+    workspace = made(r, "feature", *ROW)
+    assert not (workspace / ".jj/only-in-main").exists()
+    assert (workspace / ".jj/repo").is_file()
+    assert Path(r.jj("root", at=workspace).strip()) == workspace

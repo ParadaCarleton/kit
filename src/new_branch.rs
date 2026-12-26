@@ -111,7 +111,10 @@ fn included(root: &Path, store: &str, tracked: &HashSet<&Path>) -> Outcome<Vec<P
     }
     // Every branch's checkout lies in .worktrees, and a search of them all takes seconds.
     let exclude = format!("--exclude-from={}", patterns.display());
-    let listed = read_in(root, &["git", store, "--work-tree=.", "ls-files", "--others", "--ignored", &exclude, "-z", "--", ".", ":(exclude).worktrees"])?;
+    let listed = read_in(root, &[
+        "git", store, "--work-tree=.", "ls-files", "--others", "--ignored", &exclude, "-z", "--", ".",
+        ":(top,exclude).worktrees", ":(top,exclude).jj", ":(top,exclude).git",
+    ])?;
     // The list goes through a file: a pipe that both sides fill would block.
     let mut names: File = tempfile::tempfile()?;
     names.write_all(&listed)?;
