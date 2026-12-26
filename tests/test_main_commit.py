@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -22,8 +23,13 @@ def run(command: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Comple
     return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, check=False)
 
 
+class Workspace(NamedTuple):
+    repo: Path
+    env: dict[str, str]
+
+
 @pytest.fixture
-def workspace(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+def workspace(tmp_path: Path) -> Workspace:
     """A jj repo whose main holds base.md, pushed to a bare remote named github, with a private jj config."""
     config = tmp_path / "jj.toml"
     config.write_text('user.name = "Test"\nuser.email = "test@example.com"\n')
@@ -41,7 +47,7 @@ def workspace(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         ["jj", "git", "push", "--remote", "github", "-b", "main"],
     ):
         assert run(command, repo, env).returncode == 0
-    return repo, env
+    return Workspace(repo=repo, env=env)
 
 
 def wrap(tool: str, body: str, folder: Path, env: dict[str, str]) -> dict[str, str]:
@@ -200,10 +206,11 @@ def test_jjs_main_never_leads_gits(workspace: tuple[Path, dict[str, str]], tmp_p
 
 @pytest.mark.parametrize("bookmarked", [False, True], ids=["orphan", "bookmarked"])
 def test_it_recovers_an_edit_only_from_an_unowned_divergent_copy(
-    workspace: tuple[Path, dict[str, str]], tmp_path: Path, bookmarked: bool,
+    workspace: Workspace, tmp_path: Path, bookmarked: bool,
 ) -> None:
     """Regression: another workspace rewrote the checkout's commit, and jj moved the edits on disk to a divergent copy."""
-    repo, env = workspace
+    repo = workspace.repo
+    env = workspace.env
     other = tmp_path / "other"
     assert run(["jj", "workspace", "add", "--name", "other", "-r", "main", str(other)], repo, env).returncode == 0
     checkout = run(["jj", "log", "-r", "@", "--no-graph", "-T", "change_id"], repo, env).stdout
