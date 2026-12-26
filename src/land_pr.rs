@@ -225,24 +225,30 @@ fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
 
 /// Select working copies above the branch that a rebase must preserve.
 fn work_to_keep(base: &str, branch: &str) -> String {
-    let resting = format!(r#"({branch}+ & empty() & description(exact:""))"#);
+    let resting = resting_on(branch);
     format!("(({base}..{branch}):: ~ ::{branch} ~ {resting}) & working_copies()")
+}
+
+/// Select empty, unlabelled leaves with no refs to preserve.
+fn resting_on(branch: &str) -> String {
+    format!(r#"({branch}+ & empty() & description(exact:"") ~ merges() ~ parents(all()) ~ (bookmarks() | remote_bookmarks() | tags()))"#)
 }
 
 /// List the other workspaces with work above the branch.
 fn work_above(heads: &Heads) -> Outcome<String> {
-    log(&format!("({}) ~ @", work_to_keep(&heads.base, &heads.branch)), r#"working_copies ++ "\n""#)
+    log(&work_to_keep(&heads.base, &heads.branch),
+        r#"working_copies.filter(|workspace| !workspace.current_workspace()).map(|workspace| workspace.name() ++ "@\n").join("")"#)
 }
 
 /// Move the bookmark, and this workspace when it stands on the branch, from the commit `old` to `new`.
 fn repoint(bookmark: &str, old: &str, new: &str) -> Outcome {
     // The revision is one commit only while the bookmark still names `old`.
     quiet(&["jj", "bookmark", "set", bookmark, "--allow-backwards", "-r", &format!("exactly({new} | ({bookmark} ~ {old}), 1)")])?;
-    if !log(&format!("@ & {old}"), "commit_id")?.is_empty() {
-        return quiet(&["jj", "new", new]);
-    }
-    if !log(&format!("(@ & {old}+) ~ merges() ~ (all())-"), "commit_id")?.is_empty() {
-        return quiet(&["jj", "rebase", "-r", "@", "-d", new]);
+    let head = log(&format!("@ & ({old} | {})", resting_on(old)), "commit_id")?;
+    if !head.is_empty() {
+        // A new working copy moves only this workspace. Rewriting its old commit could move another workspace as well.
+        let destination = format!("{new} | exactly(@ ~ {head}, 0)");
+        return quiet(&["jj", "new", &destination]);
     }
     Ok(())
 }

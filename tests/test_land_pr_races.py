@@ -212,6 +212,31 @@ def test_land_pr_checks_for_late_work_inside_the_rebase(tmp_path: Path) -> None:
     assert head.stdout == (tmp_path / "late-head").read_text()
 
 
+def test_land_pr_preserves_an_edited_head_shared_by_two_workspaces(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    shared = tmp_path / "shared"
+    revision = tmp_path / "shared-head"
+
+    def prepare(run: Callable[..., str]) -> None:
+        (work / "edit.md").write_text("owned by both workspaces\n")
+        run("jj", "status", folder=work)
+        run("jj", "workspace", "add", "--name", "shared", str(shared), folder=work)
+        run("jj", "edit", "work@", folder=shared)
+        revision.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=shared))
+        (tmp_path / "other/other.md").write_text("other\n")
+        for words in (["add", "."], ["commit", "-qm", "other"], ["push", "-q", "origin", "main"]):
+            run("git", *words, folder=tmp_path / "other")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.main_subjects == ["feature", "other", "start"]
+    for folder in (work, shared):
+        head = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=folder,
+                              env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+        assert head.stdout == revision.read_text()
+        assert (folder / "edit.md").read_text() == "owned by both workspaces\n"
+
+
 @pytest.mark.parametrize("other_file", ["other.md", "feature.md"])
 def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str) -> None:
     """Regression: the rebase of a landing moved the commits of 6 other workspaces, two of them into conflicts."""
