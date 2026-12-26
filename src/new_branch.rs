@@ -114,11 +114,19 @@ fn included(root: &Path, store: &str) -> Outcome<Vec<PathBuf>> {
         "git", store, "--work-tree=.", "ls-files", "--others", "--ignored", &exclude, "-z", "--", ".",
         ":(top,exclude).worktrees", ":(top,exclude).jj", ":(top,exclude).git",
     ])?;
+    ignored(root, store, &listed)
+}
+
+/// Select the paths that Git ignores in this checkout.
+fn ignored(checkout: &Path, store: &str, paths: &[u8]) -> Outcome<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     // The list goes through a file: a pipe that both sides fill would block.
     let mut names: File = tempfile::tempfile()?;
-    names.write_all(&listed)?;
+    names.write_all(paths)?;
     names.rewind()?;
-    let done = Command::new("git").args([store, "--work-tree=.", "check-ignore", "--no-index", "-z", "--stdin"]).current_dir(root).stdin(names).stderr(Stdio::inherit()).output()?;
+    let done = Command::new("git").args([store, "--work-tree=.", "check-ignore", "--no-index", "-z", "--stdin"]).current_dir(checkout).stdin(names).stderr(Stdio::inherit()).output()?;
     let code = shell_code(done.status);
     if code > 1 { // 1 says that no file is ignored
         return Err(refuse(format_args!("`git check-ignore` exited {code}")));
@@ -216,18 +224,27 @@ pub fn main(arguments: &Arguments) -> Outcome {
     if !changes()?.is_empty() {
         read_in(&workspace, &["jj", "--quiet", "restore"])?; // a source file edited between its hash and its copy arrives stale
     }
-    let leftover = changes()?;
-    if !leftover.is_empty() {
-        return Err(refuse(format_args!("{path} starts with edits it should not have:\n{}", String::from_utf8_lossy(&leftover).trim())));
-    }
-    let mut vacant_extras = Vec::new();
+    let check_clean = || -> Outcome {
+        let leftover = changes()?;
+        if !leftover.is_empty() {
+            return Err(refuse(format_args!("{path} starts with edits it should not have:\n{}", String::from_utf8_lossy(&leftover).trim())));
+        }
+        Ok(())
+    };
+    check_clean()?;
+    let mut vacant_paths = Vec::new();
     for relative in &extra {
         if vacant(&workspace, relative)? {
-            vacant_extras.push(relative);
+            vacant_paths.extend_from_slice(relative.as_os_str().as_bytes());
+            vacant_paths.push(0);
         }
     }
-    if let Err(problem) = copy(&vacant_extras, &root, &workspace) {
-        eprintln!("new_branch: the workspace lacks some files that .worktreeinclude lists: the copy failed ({problem})");
+    let workspace_extras = ignored(&workspace, &store, &vacant_paths)?;
+    if !workspace_extras.is_empty() {
+        if let Err(problem) = copy(&workspace_extras, &root, &workspace) {
+            eprintln!("new_branch: the workspace lacks some files that .worktreeinclude lists: the copy failed ({problem})");
+        }
+        check_clean()?;
     }
     fs::create_dir_all(workspace.join(".scratch"))?; // untracked, so a fresh workspace lacks it and a redirect into it fails
     if let (Some(owner), Some(purpose)) = (owner, purpose) {

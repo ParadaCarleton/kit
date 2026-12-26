@@ -222,3 +222,23 @@ def test_ignored_copy_does_not_follow_a_symlink_in_the_requested_revision(reposi
     assert (workspace / "downloads").readlink() == shared
     assert shared_file.read_text() == "shared\n"
     assert r.jj("diff", "--summary", at=workspace) == ""
+
+
+def test_ignored_copy_stays_ignored_in_the_requested_revision(repository: Repository) -> None:
+    r = repository
+    ignore = r.root / ".gitignore"
+    ignore.write_text(ignore.read_text() + "/downloads/kept.csv\n")
+    r.jj("commit", "-m", "ignore one download")
+    old = r.commit("@-")
+    ignore.write_text(ignore.read_text() + "/downloads/\n")
+    (r.root / ".worktreeinclude").write_text("/downloads/\n")
+    r.jj("commit", "-m", "ignore all downloads")
+    r.jj("bookmark", "set", "main", "-r", "@-")
+    downloads = r.root / "downloads"
+    downloads.mkdir()
+    (downloads / "kept.csv").write_text("already ignored\n")
+    (downloads / "new.csv").write_text("ignored on main\n")
+    workspace = made(r, "feature", *ROW, "--rev", old)
+    assert (workspace / "downloads/kept.csv").read_text() == "already ignored\n"
+    assert not (workspace / "downloads/new.csv").exists()
+    assert r.jj("diff", "--summary", at=workspace) == ""
