@@ -155,7 +155,7 @@ def test_a_refused_call_makes_nothing(repository: Repository, case: str) -> None
 
 
 @pytest.mark.parametrize("colocate", [True, False])
-def test_a_new_workspace_gets_its_own_copy_of_the_listed_ignored_files(tmp_path: Path, colocate: bool) -> None:
+def test_a_workspace_copies_listed_files_ignored_in_both_checkouts(tmp_path: Path, colocate: bool) -> None:
     r = Repository(tmp_path, colocate=colocate)
     (r.root / ".gitignore").write_text(".worktrees/\n.scratch/\ndownloads/\n")
     (r.root / ".worktreeinclude").write_text("/downloads/*\n!/downloads/scraped/\n/plain.txt\n")

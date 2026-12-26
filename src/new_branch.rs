@@ -3,7 +3,7 @@
 //! The workspace's files are reflinks (copy-on-write) of another checkout's files, so a new workspace costs almost no disk.
 //! jj adds it with no files, the tracked files whose content matches the revision are copied, and `jj sparse reset` checks
 //! out the rest. A file that differs from the revision is never copied, so an interrupted run leaves no stale edit.
-//! Ignored files, such as downloads that tests read, come from the main checkout when its `.worktreeinclude` lists them.
+//! Copy selected ignored files from the main checkout. Read the patterns from its `.worktreeinclude`.
 use crate::checkout::{jj, main_checkout, stamp};
 use crate::process::{Failure, Outcome, fail, hushed_in, read_in, shell_code};
 use clap::Args;
@@ -21,8 +21,8 @@ pub const HELP: &str = "\
 The branch gets a row in the main checkout's branches.tsv: name, date, owner, base commit, purpose.
 `branches` prints every row with its status.
 
-A file `.worktreeinclude` in the main checkout lists ignored files to copy from there, in the syntax of .gitignore.
-A file that .gitignore does not ignore is never copied.
+List extra files to copy in the main checkout's `.worktreeinclude`. Use .gitignore pattern syntax.
+Both checkouts must ignore these extra files.
 
 --inside makes .worktrees/NAME in the folder of the workspace WORK. It takes no owner and no purpose, because
 WORK's row covers it. --rev is then read in WORK's folder, so `@` is WORK's working copy.
