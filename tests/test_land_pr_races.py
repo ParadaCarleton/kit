@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -40,8 +41,15 @@ exec "$REAL_GIT" "$@"
 """
 
 
-def land(tmp_path: Path, races: int, other_file: str) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
-    """Land a PR that adds `feature.md` while `races` pushes of `other_file` win. Return the run, the PR's head and main's subjects."""
+@dataclass(frozen=True)
+class Landing:
+    run: subprocess.CompletedProcess[str]
+    remote_head: str
+    main_subjects: list[str]
+
+
+def land(tmp_path: Path, races: int, other_file: str) -> Landing:
+    """Land a PR that adds `feature.md` while `races` pushes of `other_file` win."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
     config = tmp_path / "gitconfig"
     config.write_text('[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n')
@@ -74,30 +82,30 @@ def land(tmp_path: Path, races: int, other_file: str) -> tuple[subprocess.Comple
     (tmp_path / "races").write_text("0")
     result = subprocess.run([str(LAND_PR), "306", "--expect-head", head], cwd=work, capture_output=True, text=True, check=False,
                             env=environment | {"PATH": f"{stubs}:{os.environ['PATH']}"})
-    branches = run(git, f"--git-dir={server}", "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/feature")
-    return result, branches, run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines()
+    remote_head = run(git, f"--git-dir={server}", "for-each-ref", "--format=%(objectname)", "refs/heads/feature")
+    return Landing(run=result, remote_head=remote_head, main_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines())
 
 
 @pytest.mark.parametrize("races", [0, 1, 3])
 def test_land_pr_rebases_again_when_another_push_reaches_main_first(tmp_path: Path, races: int) -> None:
     # Regression: one such push stopped the run after it had moved the PR's head, so a rerun with the old head failed too.
-    result, branch, subjects = land(tmp_path, races, "other.md")
-    assert result.returncode == 0, result.stderr
-    assert subjects == ["feature", *(f"other {count}" for count in reversed(range(races))), "start"]
-    assert branch == ""
+    landing = land(tmp_path, races, "other.md")
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.main_subjects == ["feature", *(f"other {count}" for count in reversed(range(races))), "start"]
+    assert landing.remote_head == ""
 
 
 def test_land_pr_stops_after_many_lost_races_and_names_the_new_head(tmp_path: Path) -> None:
-    result, branch, subjects = land(tmp_path, 100, "other.md")
-    assert result.returncode == 1
-    assert "feature" not in subjects
-    assert subjects.count("start") == 1 and len(subjects) == 7
-    assert f"is now at {branch.split()[1]}" in result.stderr
+    landing = land(tmp_path, 100, "other.md")
+    assert landing.run.returncode == 1
+    assert "feature" not in landing.main_subjects
+    assert landing.main_subjects.count("start") == 1 and len(landing.main_subjects) == 7
+    assert f"is now at {landing.remote_head}" in landing.run.stderr
 
 
 def test_land_pr_stops_when_the_push_that_won_conflicts(tmp_path: Path) -> None:
-    result, branch, subjects = land(tmp_path, 1, "feature.md")
-    assert result.returncode == 1
-    assert "conflicts in" in result.stderr
-    assert subjects == ["other 0", "start"]
-    assert branch.startswith("feature ")
+    landing = land(tmp_path, 1, "feature.md")
+    assert landing.run.returncode == 1
+    assert "conflicts in" in landing.run.stderr
+    assert landing.main_subjects == ["other 0", "start"]
+    assert landing.remote_head
