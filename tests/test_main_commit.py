@@ -752,9 +752,10 @@ def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Ite
 
 
 @pytest.mark.parametrize("ref_change", ["remote before fetch", "local before import"])
-def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: tuple[Path, dict[str, str]], ref_change: str) -> None:
+def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: Workspace, ref_change: str) -> None:
     """Regression: a fetch that read GitHub from before a push abandoned the pushed commit and moved the work above it."""
-    repo, env = workspace
+    repo = workspace.repo
+    env = workspace.env
     other = repo.parent / "other"
 
     def jj(folder: Path, *words: str) -> str:
