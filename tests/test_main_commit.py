@@ -888,6 +888,38 @@ def test_fetch_retries_only_ref_rejections(workspace: Workspace, tmp_path: Path,
     assert done.stderr.count(scenario.diagnostic) == min(scenario.failures, scenario.tries)
 
 
+def test_fetch_retries_after_a_real_ref_lock_is_released(workspace: Workspace, tmp_path: Path) -> None:
+    repo = workspace.repo
+    env = workspace.env
+    remote = ["git", "--git-dir", str(tmp_path / "remote.git")]
+    author = env | {"GIT_AUTHOR_NAME": "Other", "GIT_AUTHOR_EMAIL": "other@example.com",
+                    "GIT_COMMITTER_NAME": "Other", "GIT_COMMITTER_EMAIL": "other@example.com"}
+    winner = subprocess.run([*remote, "commit-tree", "main^{tree}", "-p", "main", "-m", "other session"],
+                            cwd=repo, env=author, check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*remote, "update-ref", "refs/heads/main", winner], cwd=repo, env=env, check=True)
+    git_directory = Path(run(["jj", "git", "root"], repo, env).stdout.strip())
+    lock = git_directory / "refs/jj/remote-bookmarks/github/main.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.touch()
+    marker = tmp_path / "released-lock"
+    quoted_lock = shlex.quote(str(lock))
+    release_after_fetch = f"""if [ "$1 $2" = "git fetch" ] && [ -f {quoted_lock} ]; then
+    "$TOOL" "$@"
+    fetch_status=$?
+    mv {quoted_lock} {shlex.quote(str(marker))} || exit 9
+    exit "$fetch_status"
+fi
+exec "$TOOL" "$@"
+"""
+    wrapped = wrap("jj", release_after_fetch, tmp_path / "jj-wrapper", env)
+    (repo / "board.md").write_text("mine\n")
+    done = run([str(SCRIPT), "board", "board.md"], repo, wrapped)
+    assert done.returncode == 0, done.stderr
+    assert marker.exists() and REJECTED_MAIN_REF in done.stderr
+    assert run([*remote, "rev-parse", "main^"], repo, env).stdout.strip() == winner
+    assert "board.md" in main_files(repo, env)
+
+
 def test_fetch_passes_on_a_prompt_before_it_exits(workspace: Workspace, tmp_path: Path) -> None:
     repo = workspace.repo
     env = workspace.env
