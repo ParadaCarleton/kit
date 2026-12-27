@@ -113,6 +113,20 @@ def test_it_names_the_conflicts_and_the_operation_to_revert(shared: Repository) 
     assert shared.commit("mine") == before
 
 
+def test_it_reports_conflicts_in_a_working_copy_above_a_clean_branch(shared: Repository) -> None:
+    folder = shared.path("mine")
+    (folder / "main.txt").write_text("uncommitted edit\n")
+    done = shared.tool("rebase-onto-main", "mine", at=folder)
+    assert done.returncode == 1 and "1 commits conflict" in done.stderr, done.stdout + done.stderr
+    assert "Push:" not in done.stdout
+    assert shared.commit("mine & conflicts()") == ""
+    assert shared.commit("mine@ & conflicts()")
+    revert = done.stderr.split("revert this rebase: ")[1].split()
+    assert len(revert[3]) == 128
+    shared.jj(*revert[1:], at=folder)
+    assert (folder / "main.txt").read_text() == "uncommitted edit\n"
+
+
 @pytest.mark.parametrize("name", ["missing", "main"])
 def test_it_refuses_a_name_that_is_no_branch(shared: Repository, name: str) -> None:
     done = shared.tool("rebase-onto-main", name)

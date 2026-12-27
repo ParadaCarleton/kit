@@ -44,6 +44,19 @@ fn latest_operation() -> Outcome<String> {
     read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])
 }
 
+/// Find this rebase's operation. A no-op can leave the operation log unchanged.
+fn rebase_operation(token: &str, before: &str) -> Outcome<Option<String>> {
+    let template = format!(r#"if({} && description.starts_with("rebase"), id ++ "\n")"#, carries(token));
+    let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &template])?;
+    if let Some(operation) = operations.lines().next() {
+        return Ok(Some(operation.to_owned()));
+    }
+    if latest_operation()? == before {
+        return Ok(None);
+    }
+    Err(refuse("could not identify the rebase operation; inspect the operation log before pushing"))
+}
+
 /// Read the target of a single, unambiguous bookmark.
 fn bookmark_target(operation: &str, revset: &str, name: &str) -> Outcome<String> {
     let commits = lines(operation, revset, "commit_id")?;
@@ -116,13 +129,16 @@ pub fn main(arguments: &Arguments) -> Outcome {
     let source = format!("roots({own}) | {}", pinned.join(" | "));
     let run = token("rebase-onto-main");
     show(&["jj", "rebase", "-s", &source, "-d", &onto, "--config", &format!("rebase-onto-main.token='{run}'")])?;
-    let current = latest_operation()?;
+    let rebased = rebase_operation(&run, &operation)?;
+    let current = rebased.as_deref().unwrap_or(&operation);
     let marks = patterns.iter().map(|pattern| format!("bookmarks({pattern})")).collect::<Vec<_>>().join(" | ");
-    let conflicts = lines(&current, &format!("({onto}..({marks})) & conflicts()"), NAMED)?;
+    let affected = format!("({onto}..({marks}))::");
+    let checked = if rebased.is_some() { format!("({affected}) | (all() ~ at_operation(@-, all()))") } else { affected };
+    let conflicts = lines(current, &format!("({checked}) & conflicts()"), NAMED)?;
     if !conflicts.is_empty() {
-        let template = format!(r#"if({}, id.short() ++ "\n")"#, carries(&run));
-        let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &template])?;
-        let revert = operations.lines().next().map_or_else(String::new, |operation| format!("\nResolve them, or revert this rebase: jj op revert {operation}"));
+        let revert = rebased.map_or_else(|| "\nResolve the existing conflicts before pushing.".to_owned(), |operation| {
+            format!("\nResolve them, or revert this rebase: jj op revert {operation}")
+        });
         return Err(refuse(format!("{} commits conflict:\n  {}{revert}", conflicts.len(), conflicts.join("\n  "))));
     }
     let flags: Vec<String> = branches.iter().map(|branch| format!("-b {branch}")).collect();
