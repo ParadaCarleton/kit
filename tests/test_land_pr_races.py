@@ -132,9 +132,9 @@ def land(
     run("jj", "commit", "-m", "feature", folder=work)
     run("jj", "bookmark", "create", "feature", "-r", "@-", folder=work)
     run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
-    head = run(git, f"--git-dir={server}", "rev-parse", "feature")
     if prepare is not None:
         prepare(run)
+    head = run(git, f"--git-dir={server}", "rev-parse", "feature")
     for name, text in (("gh", GH), ("git", GIT), ("jj", JJ)):
         (stubs / name).write_text(text)
         (stubs / name).chmod(0o755)
@@ -355,3 +355,26 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
         unlanded = subprocess.run(["jj", "log", "--no-graph", "-r", "main..stacked", "-T", "description"], cwd=tmp_path / "work",
                                   env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
         assert unlanded.stdout == "stacked\n"
+
+
+def test_landing_preserves_a_reviewer_on_a_sibling_line(tmp_path: Path) -> None:
+    reviewer = tmp_path / "beside"
+    original = tmp_path / "reviewer-head"
+
+    def prepare(run: RunCommand) -> None:
+        work = tmp_path / "work"
+        run("jj", "workspace", "add", "--name", "review-sibling", "-r", "feature", str(reviewer), folder=work)
+        (reviewer / "review.md").write_text("sibling work\n")
+        original.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=reviewer))
+        (work / "second.md").write_text("more feature work\n")
+        run("jj", "commit", "-m", "second feature commit", folder=work)
+        run("jj", "bookmark", "set", "feature", "-r", "@-", folder=work)
+        run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
+        advance_main(run, tmp_path / "other", "other.md")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.main_subjects == ["second feature commit", "feature", "other", "start"]
+    current = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=reviewer,
+                             env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+    assert current.stdout == original.read_text()

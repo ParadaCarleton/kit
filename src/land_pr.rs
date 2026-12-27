@@ -224,20 +224,23 @@ struct Held {
     workspaces: Vec<String>,
     /// An empty leaf directly on this branch. Its files can still hold unsnapshotted edits.
     resting: bool,
+    follows_branch: bool,
 }
 
 /// List the commits of other workspaces that a rebase would move: the reviewers' and the rest.
 fn work_above(heads: &Heads) -> Outcome<(Vec<Held>, Vec<Held>)> {
     let resting = serde_json::json!(resting_on(&heads.branch));
+    let followers = serde_json::json!(format!("{}::", heads.branch));
     let template = format!(concat!(
         r#"json({{"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
-        r#" "resting" => self.contained_in({})}}) ++ "\n""#,
-    ), resting);
+        r#" "resting" => self.contained_in({}), "follows_branch" => self.contained_in({})}}) ++ "\n""#,
+    ), resting, followers);
     let held: Vec<Held> = log(&work_to_keep(&heads.base, &heads.branch), &template)?
         .lines()
         .map(|line| serde_json::from_str(line).map_err(|error| refuse(format!("could not read commit ownership from jj: {error}"))))
         .collect::<Outcome<_>>()?;
-    Ok(held.into_iter().filter(|held| !held.workspaces.is_empty()).partition(|held| held.workspaces.iter().all(|name| is_review(name))))
+    Ok(held.into_iter().filter(|held| !held.workspaces.is_empty())
+        .partition(|held| held.follows_branch && held.workspaces.iter().all(|name| is_review(name))))
 }
 
 /// The numbers of the open PRs whose base is `bookmark`.
