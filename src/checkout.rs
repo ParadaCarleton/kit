@@ -1,8 +1,13 @@
 //! The main checkout of a jj repository, which holds the branch log `branches.tsv` and the workspaces in `.worktrees/`.
-use crate::process::{Outcome, fail, read_in};
+use crate::process::{Outcome, fail, quiet, read_in};
 use jiff::{Timestamp, tz::TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Synchronize Git refs without abandoning commits that became unreachable in Git.
+pub fn sync_git_refs(arguments: &[&str]) -> Outcome {
+    quiet(&[&["jj"][..], arguments, &["--config", "git.abandon-unreachable-commits=false"]].concat())
+}
 
 /// Run jj in `directory` without a snapshot of its working copy: one per call costs about 40 ms.
 pub fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {

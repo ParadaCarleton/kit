@@ -98,10 +98,6 @@ pub fn quiet<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::null()).stderr(Stdio::inherit()).output()).map(drop)
 }
 
-/// The jj setting that keeps the commits a moved remote branch leaves. By default jj abandons them and moves the work that
-/// another workspace has above them, without their changes.
-pub const KEEP_COMMITS: [&str; 2] = ["--config", "git.abandon-unreachable-commits=false"];
-
 /// Run `words` with our stdout and stderr.
 pub fn show<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::inherit()).stderr(Stdio::inherit()).output()).map(drop)

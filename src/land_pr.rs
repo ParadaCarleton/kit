@@ -2,8 +2,9 @@
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
+use crate::checkout::sync_git_refs;
 use crate::github::github_remote;
-use crate::process::{Failure, KEEP_COMMITS, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
+use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
 use std::path::Path;
 
@@ -32,8 +33,8 @@ fn commit_at(operation: &str, revision: &str) -> Outcome<String> {
 /// Fetch `remote` and keep the commits that a moved remote branch leaves.
 fn fetch(remote: &str) -> Outcome {
     // Read the refs of our own push first. During the fetch, another session's command could read them and abandon.
-    quiet(&[&["jj", "git", "import"][..], &KEEP_COMMITS].concat())?;
-    quiet(&[&["jj", "git", "fetch", "--remote", remote][..], &KEEP_COMMITS].concat())
+    sync_git_refs(&["git", "import"])?;
+    sync_git_refs(&["git", "fetch", "--remote", remote])
 }
 
 /// One field of a PR, read through `gh`.

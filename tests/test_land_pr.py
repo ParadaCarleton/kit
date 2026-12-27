@@ -339,7 +339,9 @@ def test_land_pr_finishes_when_main_takes_the_push_but_the_connection_breaks(tmp
     assert result.returncode == 0, result.stderr
     assert "retargeted PR 307 to main" in result.stdout
     assert BRANCH_DELETE in calls
-    assert calls.index(f"git fetch --remote github {KEEP}", calls.index(MAIN_PUSH)) < calls.index(BRANCH_DELETE)
+    fetched = calls.index(f"git fetch --remote github {KEEP}", calls.index(MAIN_PUSH))
+    assert calls[fetched - 1] == f"git import {KEEP}"
+    assert fetched < calls.index(BRANCH_DELETE)
 
 
 def test_land_pr_never_reverts_another_sessions_operation_after_a_noop_rebase(tmp_path: Path) -> None:
