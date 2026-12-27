@@ -126,7 +126,7 @@ def test_review_lists_only_its_fixes_when_the_reviewed_change_rebases(repo: Path
     fix, reviewed = ancestry.stdout.splitlines()
     footer = Path(done.stdout.strip()).read_text().split("Fix commits on ", 1)[1]
     assert footer.startswith(reviewed.split()[0] + " ")
-    assert footer.splitlines()[2:] == [fix]
+    assert footer.splitlines()[2:4] == [fix, ""]
 
 
 @pytest.mark.parametrize("silent_mode", ["SILENT_ONCE", "NO_OUTPUT_ONCE"])

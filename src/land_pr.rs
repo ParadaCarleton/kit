@@ -222,7 +222,7 @@ fn resting_on(branch: &str) -> String {
 struct Held {
     commit: String,
     workspaces: Vec<String>,
-    /// An empty leaf directly on this branch. Its files can still hold unsnapshotted edits.
+    /// An empty leaf directly on this branch, or on the stack that this workspace holds. Its files can still hold unsnapshotted edits.
     resting: bool,
     follows_branch: bool,
 }
@@ -235,7 +235,8 @@ struct HeldWork {
 
 /// List the commits of other workspaces that a rebase would move: the reviewers' and the rest.
 fn work_above(heads: &Heads) -> Outcome<HeldWork> {
-    let resting = serde_json::json!(resting_on(&heads.branch));
+    let own_line = format!("({0} | ({0}:: & ::@))", heads.branch);
+    let resting = serde_json::json!(resting_on(&own_line));
     let followers = serde_json::json!(format!("{}::", heads.branch));
     let template = format!(concat!(
         r#"json({{"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,

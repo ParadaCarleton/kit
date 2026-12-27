@@ -328,17 +328,18 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         assert jj("log", "--no-graph", "-r", "main..@", "-T", 'description.first_line() ++ if(conflict, " conflict") ++ "\\n"') == "stacked"
 
 
-@pytest.mark.parametrize("workspace", ["review-feature", "resting", "shared"])
+@pytest.mark.parametrize("workspace", ["review-feature", "resting", "shared", "resting-higher"])
 def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: str) -> None:
     """Regression: empty workspaces above a branch made the landing push a copy, and the next PR of the stack conflicted with main."""
     def prepare(run: RunCommand) -> None:
         work = tmp_path / "work"
         name = "review-feature" if workspace == "shared" else workspace
-        run("jj", "workspace", "add", "--name", name, "-r", "feature", str(tmp_path / "beside"), folder=work)
+        if workspace != "resting-higher":
+            run("jj", "workspace", "add", "--name", name, "-r", "feature", str(tmp_path / "beside"), folder=work)
         if workspace == "shared":
             run("jj", "workspace", "add", "--name", "resting", "-r", "feature", str(tmp_path / "shared"), folder=work)
             run("jj", "edit", "review-feature@", folder=tmp_path / "shared")
-        if workspace != "review-feature":
+        if workspace in ("resting", "shared"):
             (tmp_path / "beside/edit.md").write_text("unsnapshotted edit\n")
         run("jj", "new", "feature", folder=work)
         (work / "stacked.md").write_text("stacked\n")
@@ -346,6 +347,9 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
         run("jj", "bookmark", "create", "stacked", "-r", "@-", folder=work)
         run("jj", "git", "push", "--remote", "github", "-b", "stacked", folder=work)
         (tmp_path / "stacked-pr").touch()
+        if workspace == "resting-higher":
+            run("jj", "workspace", "add", "--name", workspace, "-r", "stacked", str(tmp_path / "beside"), folder=work)
+            (tmp_path / "beside/edit.md").write_text("unsnapshotted edit\n")
         advance_main(run, tmp_path / "other", "other.md")
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
