@@ -2,6 +2,7 @@
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
+use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
 use std::path::Path;
@@ -49,30 +50,6 @@ fn check_main_target(pr: &str) -> Outcome {
         return Err(refuse(format!("PR {pr} targets {base}; land {base} first")));
     }
     Ok(())
-}
-
-/// `owner/name` of a GitHub remote URL in lower case.
-fn github_name(url: &str) -> Option<String> {
-    let (authority, name) = if let Some((_, address)) = url.split_once("://") {
-        address.split_once('/')?
-    } else {
-        url.split_once(':')?
-    };
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let hostname = host.split_once(':').map_or(host, |(hostname, _)| hostname);
-    hostname.eq_ignore_ascii_case("github.com").then(|| name.strip_suffix(".git").unwrap_or(name).to_lowercase())
-}
-
-/// The one Git remote that names the PR's GitHub repository; a repository can also carry mirror remotes.
-pub fn github_remote() -> Outcome<String> {
-    let repository = read(&["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])?.to_lowercase();
-    let listing = read(&["jj", "git", "remote", "list"])?;
-    let words: Vec<&str> = listing.split_whitespace().collect();
-    let remotes: Vec<&str> = words.as_chunks().0.iter().filter(|[_, url]| github_name(url).as_deref() == Some(repository.as_str())).map(|[name, _]| *name).collect();
-    match remotes[..] {
-        [remote] => Ok(remote.to_owned()),
-        _ => Err(refuse(format!("{} git remotes name github.com/{repository} ({}); the tool needs exactly one", remotes.len(), remotes.join(" ")))),
-    }
 }
 
 /// Waive the Corset record for `fork` or an explicit Julia version at or above 1.14.
@@ -367,7 +344,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     if Path::new(&workspace).join(".jj/repo").is_dir() && !log("@ ~ empty()", "change_id")?.is_empty() {
         return Err(refuse("the default workspace holds edits; run land-pr from another workspace"));
     }
-    let remote = github_remote()?;
+    let remote = github_remote("land-pr")?;
     let remote = remote.as_str();
     check_main_target(pr)?;
     match field(pr, "isCrossRepository", ".isCrossRepository")?.as_str() {
@@ -507,13 +484,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_github_remote_is_named_by_ssh_and_https_urls() {
-        for url in ["git@github.com:Owner/Name.git", "https://github.com/owner/name", "ssh://git@GitHub.com:22/owner/name.git"] {
-            assert_eq!(github_name(url).as_deref(), Some("owner/name"));
-        }
-        for url in ["ssh://box/home/name.git", "https://mirror-github.com/owner/name.git", "ssh://box/github.com/owner/name.git", "owner/name"] {
-            assert_eq!(github_name(url), None);
-        }
-    }
 }

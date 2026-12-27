@@ -3,6 +3,7 @@
 mod branches;
 mod checkout;
 mod find_macdev;
+mod github;
 mod install;
 mod land_pr;
 mod main_commit;

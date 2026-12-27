@@ -102,3 +102,10 @@ def test_it_names_the_conflicts_and_the_operation_to_revert(shared: Repository) 
 def test_it_refuses_a_name_that_is_no_branch(shared: Repository, name: str) -> None:
     done = shared.tool("rebase-onto-main", name)
     assert done.returncode != 0 and name in done.stderr, done.stdout + done.stderr
+
+
+def test_remote_discovery_errors_name_this_command(shared: Repository) -> None:
+    (shared.tools / "gh").write_text("#!/bin/sh\necho other/project\n")
+    done = shared.tool("rebase-onto-main", "mine")
+    assert done.returncode == 1, done.stderr
+    assert done.stderr.startswith("rebase-onto-main: 0 git remotes name github.com/other/project")
