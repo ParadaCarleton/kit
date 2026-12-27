@@ -353,6 +353,15 @@ fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &
     if !conflicted.is_empty() {
         return Err(rebase.abort(&format!("conflicts in {conflicted}")));
     }
+    if !reviews.is_empty() {
+        let conflicts = read(&[
+            "jj", "--at-op", &candidate.operation, "log", "--no-graph", "-r", &format!("({base}..{landing}):: & conflicts()"),
+            "-T", r#"if(local_bookmarks || working_copies.any(|copy| !copy.current_workspace()), commit_id.short(8) ++ " ")"#,
+        ])?;
+        if !conflicts.is_empty() {
+            return Err(rebase.abort(&format!("conflicts in review or stacked work: {conflicts}")));
+        }
+    }
     if commit_at(&candidate.operation, &remote_bookmark)? != *published {
         return Err(refuse(format!("remote bookmark {remote_bookmark} changed beside the rebase; nothing pushed")));
     }

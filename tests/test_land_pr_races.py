@@ -378,3 +378,21 @@ def test_landing_preserves_a_reviewer_on_a_sibling_line(tmp_path: Path) -> None:
     current = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=reviewer,
                              env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
     assert current.stdout == original.read_text()
+
+
+def test_landing_refuses_a_rebase_that_conflicts_in_the_reviewer_checkout(tmp_path: Path) -> None:
+    reviewer = tmp_path / "beside"
+    original = tmp_path / "reviewer-head"
+
+    def prepare(run: RunCommand) -> None:
+        run("jj", "workspace", "add", "--name", "review-feature", "-r", "feature", str(reviewer), folder=tmp_path / "work")
+        (reviewer / "review-note.md").write_text("reviewer's edit\n")
+        original.write_text(run("jj", "log", "--no-graph", "-r", "@", "-T", "commit_id", folder=reviewer))
+        advance_main(run, tmp_path / "other", "review-note.md")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    assert landing.run.returncode == 1 and "conflicts in review or stacked work" in landing.run.stderr, landing.run.stderr
+    assert landing.main_subjects == ["other", "start"] and landing.remote_head == landing.validated_head
+    current = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=reviewer,
+                             env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+    assert current.stdout == original.read_text()
