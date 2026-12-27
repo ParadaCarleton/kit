@@ -13,7 +13,8 @@ Run it in any workspace of the repository. It fetches main first.
 It refuses when a commit that would move
 - is the working copy of another workspace, unless a named branch or `review-*` has that workspace's name;
 - carries a bookmark you did not name;
-- merges a named branch into other work.
+- merges a named branch into other work;
+- ends an unnamed line of work outside the named branches and workspaces.
 Name every branch of your own stack to move them together.
 
 Exit 1 with conflicts leaves the rebase in place, and prints the command that reverts it.";
@@ -97,6 +98,8 @@ fn others_work(operation: &str, own: &str, branches: &[String]) -> Outcome<Vec<S
     }
     let merges = lines(operation, &format!("(({own}):: ~ ({own})) & merges()"), NAMED)?;
     found.extend(merges.into_iter().map(|commit| format!("{commit}: merges a named branch into other work")));
+    let detached = format!(r#"((({own}):: ~ ({own})) & visible_heads()) ~ (working_copies() | bookmarks() | merges() | (empty() & description(exact:"")))"#);
+    found.extend(lines(operation, &detached, NAMED)?.into_iter().map(|commit| format!("{commit}: ends an unnamed line of work")));
     Ok(found)
 }
 

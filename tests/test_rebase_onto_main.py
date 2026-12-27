@@ -91,6 +91,11 @@ def test_it_refuses_to_move_a_merge_of_the_branch(shared: Repository) -> None:
     refused(shared, "mine", reason="a merge tree: merges a named branch into other work")
 
 
+def test_it_refuses_to_rewrite_an_unnamed_line_of_other_work(shared: Repository) -> None:
+    shared.jj("new", "--no-edit", "mine", "-m", "a detached experiment")
+    refused(shared, "mine", reason="a detached experiment: ends an unnamed line of work")
+
+
 def test_it_moves_a_branch_that_merged_main(shared: Repository) -> None:
     folder = shared.path("mine")
     shared.jj("new", "mine", "main", "-m", "merge main", at=folder)
