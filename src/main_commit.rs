@@ -3,7 +3,7 @@
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
 //! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
-use crate::checkout::sync_git_refs;
+use crate::checkout::jj_preserving_commits;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
 use rustix::fs::{FlockOperation, fcntl_lock};
 use std::fs::{File, OpenOptions};
@@ -52,7 +52,7 @@ fn report(failure: &Failure, mut progress: Progress) -> Failure {
         let source = format!(
             "exactly({commit} & @- ~ ::(bookmarks() | remote_bookmarks() | tags() | (working_copies() ~ @)) ~ parents(children({commit}) ~ @), 1)"
         );
-        let returned = quiet(&["jj", "squash", "--from", &source, "--into", "@", "--use-destination-message"]).is_ok();
+        let returned = jj_preserving_commits(&["squash", "--from", &source, "--into", "@", "--use-destination-message"]).is_ok();
         let place = if returned { "back in the working copy; rerun".to_owned() } else { format!("in commit {commit}") };
         progress.hint = format!("{} The edits are {place}.", progress.hint);
     }
@@ -202,7 +202,7 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
         progress.hint += " Another command moved local main during the run.";
         return Err(Failure { code: 1, message: None });
     }
-    sync_git_refs(&["--ignore-working-copy", "git", "import"])
+    jj_preserving_commits(&["--ignore-working-copy", "git", "import"])
 }
 
 /// Give each leftover divergent copy of the landed commit its own change id. Such a copy holds edits to files that this run
@@ -220,7 +220,7 @@ fn separate_copies(target: &str) -> Outcome {
 }
 
 fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
-    sync_git_refs(&["git", "fetch", "--remote", "github", "--branch", "main"])?;
+    jj_preserving_commits(&["git", "fetch", "--remote", "github", "--branch", "main"])?;
     let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
     let files: Vec<Named> = paths
         .iter()

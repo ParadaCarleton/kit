@@ -751,7 +751,9 @@ def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Ite
         server.server_close()
 
 
-@pytest.mark.parametrize("ref_change", ["remote main before fetch", "remote feature before fetch", "local feature before import"])
+@pytest.mark.parametrize("ref_change", [
+    "remote main before fetch", "remote feature before fetch", "local feature before import", "local feature before recovery",
+])
 def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: Workspace, ref_change: str) -> None:
     """Regression: a fetch that read GitHub from before a push abandoned the pushed commit and moved the work above it."""
     repo = workspace.repo
@@ -789,9 +791,10 @@ def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: Workspace,
     if ref_change.startswith("remote "):
         assert run([*remote, "update-ref", f"refs/heads/{bookmark}", before_push], repo, env).returncode == 0
     else:
+        close_push = "exit 1\n" if ref_change.endswith("recovery") else ""
         rewind = (
-            f'if [ "$2" = push ]; then "$TOOL" "$1" update-ref refs/remotes/github/feature {shlex.quote(before_push)} || exit; fi\n'
-            'exec "$TOOL" "$@"'
+            f'if [ "$2" = push ]; then\n"$TOOL" "$1" update-ref refs/remotes/github/feature {shlex.quote(before_push)} || exit\n'
+            f'{close_push}fi\nexec "$TOOL" "$@"'
         )
         command_env = wrap("git", rewind, repo.parent / "late-ref", env)
     if bookmark != "main":
@@ -799,6 +802,8 @@ def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: Workspace,
     done = run([str(SCRIPT), "edit", "added.md"], repo, command_env)
     if bookmark == "main":
         assert done.returncode == 1 and "added.md has no change" in done.stderr, done.stderr
+    elif ref_change.endswith("recovery"):
+        assert done.returncode == 1 and "The edits are back in the working copy" in done.stderr, done.stderr
     else:
         assert done.returncode == 0, done.stderr
     assert jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"') == work

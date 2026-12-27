@@ -2,7 +2,7 @@
 //!
 //! `jj rebase` takes every descendant along: other workspaces' working copies, other branches and merges that stand on the
 //! branch. This tool lists them and changes nothing instead.
-use crate::checkout::sync_git_refs;
+use crate::checkout::jj_preserving_commits;
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, read, show, token};
 use clap::Args;
@@ -108,7 +108,7 @@ pub fn main(arguments: &Arguments) -> Outcome {
     limit_silent_http()?;
     let branches = &arguments.branches;
     let remote = github_remote("rebase-onto-main")?;
-    sync_git_refs(&["--ignore-working-copy", "git", "fetch", "--remote", &remote, "--branch", "main"])?;
+    jj_preserving_commits(&["--ignore-working-copy", "git", "fetch", "--remote", &remote, "--branch", "main"])?;
     read(&["jj", "log", "--no-graph", "-r", "@", "-T", "commit_id"])?;
     let operation = latest_operation()?;
     let main = format!("remote_bookmarks(exact:main, remote=exact:{})", serde_json::json!(remote));

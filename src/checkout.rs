@@ -4,8 +4,8 @@ use jiff::{Timestamp, tz::TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Synchronize Git refs without abandoning commits that became unreachable in Git.
-pub fn sync_git_refs(arguments: &[&str]) -> Outcome {
+/// Run jj without abandoning commits that became unreachable in Git.
+pub fn jj_preserving_commits(arguments: &[&str]) -> Outcome {
     quiet(&[&["jj"][..], arguments, &["--config", "git.abandon-unreachable-commits=false"]].concat())
 }
 
