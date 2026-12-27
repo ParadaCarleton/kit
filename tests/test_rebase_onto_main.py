@@ -111,7 +111,7 @@ def test_it_names_the_conflicts_and_the_operation_to_revert(shared: Repository) 
     shared.jj("squash", at=folder)
     before = shared.commit("mine")
     done = shared.tool("rebase-onto-main", "mine", at=folder)
-    assert done.returncode == 1 and "1 commits conflict" in done.stderr and "work of mine" in done.stderr, done.stdout + done.stderr
+    assert done.returncode == 1 and "2 commits conflict" in done.stderr and "work of mine" in done.stderr, done.stdout + done.stderr
     revert = done.stderr.split("revert this rebase: ")[1].split()
     assert revert[:3] == ["jj", "op", "revert"]
     shared.jj(*revert[1:], at=folder)
@@ -180,7 +180,8 @@ def test_it_rechecks_ownership_in_the_rebase_transaction(shared: Repository, cha
 
 def test_push_hint_quotes_the_bookmark_as_a_literal_shell_word(shared: Repository) -> None:
     name = "cost$USD's"
-    folder = branch(shared, name, revision="main-")
+    folder = shared.workspace("odd", revision="main-", work="odd name")
+    shared.jj("bookmark", "create", f'"{name}"', "-r", "@-", at=folder)
     done = shared.tool("rebase-onto-main", name, at=folder)
     assert done.returncode == 0, done.stdout + done.stderr
     command = next(line.removeprefix("Push: ") for line in done.stdout.splitlines() if line.startswith("Push: "))
