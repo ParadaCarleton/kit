@@ -751,7 +751,8 @@ def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Ite
         server.server_close()
 
 
-def test_a_late_fetch_keeps_the_commits_another_session_pushed(workspace: tuple[Path, dict[str, str]]) -> None:
+@pytest.mark.parametrize("ref_change", ["remote before fetch", "local before import"])
+def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: tuple[Path, dict[str, str]], ref_change: str) -> None:
     """Regression: a fetch that read GitHub from before a push abandoned the pushed commit and moved the work above it."""
     repo, env = workspace
     other = repo.parent / "other"
@@ -767,18 +768,29 @@ def test_a_late_fetch_keeps_the_commits_another_session_pushed(workspace: tuple[
     jj(other, "bookmark", "create", "feature", "-r", "@")
     jj(other, "git", "push", "--remote", "github", "-b", "feature")
     remote = ["git", "--git-dir", str(repo.parent / "remote.git")]
-    before_push = run([*remote, "rev-parse", "feature"], repo, env).stdout.strip()
+    feature = run([*remote, "rev-parse", "feature"], repo, env)
+    feature.check_returncode()
+    before_push = feature.stdout.strip()
     (other / "code.txt").write_text("new\n")
     jj(other, "git", "push", "--remote", "github", "-b", "feature")
     jj(other, "new", "-m", "work on top")
     work = jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"')
     pushed = jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id")
-    assert run([*remote, "update-ref", "refs/heads/feature", before_push], repo, env).returncode == 0
+    command_env = env
+    if ref_change == "remote before fetch":
+        assert run([*remote, "update-ref", "refs/heads/feature", before_push], repo, env).returncode == 0
+    else:
+        rewind = (
+            f'if [ "$2" = push ]; then "$TOOL" "$1" update-ref refs/remotes/github/feature {shlex.quote(before_push)} || exit; fi\n'
+            'exec "$TOOL" "$@"'
+        )
+        command_env = wrap("git", rewind, repo.parent / "late-ref", env)
     (repo / "added.md").write_text("edit\n")
-    done = run([str(SCRIPT), "edit", "added.md"], repo, env)
+    done = run([str(SCRIPT), "edit", "added.md"], repo, command_env)
     assert done.returncode == 0, done.stderr
     assert jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"') == work
-    assert jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id") == pushed
+    if ref_change == "remote before fetch":
+        assert jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id") == pushed
 
 
 @pytest.mark.parametrize(("silent", "lands"), [

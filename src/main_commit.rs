@@ -202,7 +202,7 @@ fn push(target: &str, progress: &mut Progress) -> Outcome {
         progress.hint += " Another command moved local main during the run.";
         return Err(Failure { code: 1, message: None });
     }
-    quiet(&["jj", "--ignore-working-copy", "git", "import"])
+    sync_git_refs(&["--ignore-working-copy", "git", "import"])
 }
 
 /// Give each leftover divergent copy of the landed commit its own change id. Such a copy holds edits to files that this run
