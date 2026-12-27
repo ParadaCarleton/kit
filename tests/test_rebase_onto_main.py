@@ -63,6 +63,20 @@ def test_it_refuses_to_move_another_workspace(shared: Repository) -> None:
     refused(shared, "mine", reason="is the working copy of workspace theirs")
 
 
+def test_it_lists_another_workspaces_full_name(shared: Repository) -> None:
+    shared.workspace("foreign session", revision="mine")
+    refused(shared, "mine", reason="is the working copy of workspace foreign session")
+
+
+def test_caller_and_review_workspace_can_share_a_working_copy_commit(shared: Repository) -> None:
+    operator = shared.workspace("operator", revision="mine")
+    reviewer = shared.workspace("review-tooling", revision="mine")
+    shared.jj("edit", "operator@", at=reviewer)
+    assert shared.commit("operator@") == shared.commit("review-tooling@")
+    done = shared.tool("rebase-onto-main", "mine", at=operator)
+    assert done.returncode == 0 and on_main(shared, "mine"), done.stdout + done.stderr
+
+
 def test_it_refuses_to_move_a_branch_that_was_not_named(shared: Repository) -> None:
     branch(shared, "stacked", revision="mine")
     refused(shared, "mine", reason="carries the branch stacked")

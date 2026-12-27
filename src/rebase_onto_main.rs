@@ -5,6 +5,7 @@
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use clap::Args;
+use serde::Deserialize;
 
 pub const HELP: &str = "\
 Run it in any workspace of the repository. It fetches main first.
@@ -41,20 +42,27 @@ fn lines(revset: &str, template: &str) -> Outcome<Vec<String>> {
 
 const NAMED: &str = r#"commit_id.short() ++ " " ++ description.first_line()"#;
 
+#[derive(Deserialize)]
+struct Owners {
+    commit: String,
+    workspaces: Vec<String>,
+    bookmarks: Vec<String>,
+}
+
 /// Why each commit that the rebase would move belongs to somebody else.
 fn others_work(own: &str, branches: &[String]) -> Outcome<Vec<String>> {
-    let here = read(&["jj", "--ignore-working-copy", "workspace", "list", "-T", r#"if(target.current_working_copy(), name ++ "\n")"#])?;
-    let template = r#"commit_id.short() ++ "\t" ++ working_copies.map(|copy| copy.name()).join(" ") ++ "\t" ++ local_bookmarks.map(|mark| mark.name()).join(" ")"#;
+    let template = concat!(
+        r#"json({"commit" => commit_id.short(), "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
+        r#" "bookmarks" => local_bookmarks.map(|mark| mark.name())})"#,
+    );
     let mut found = Vec::new();
     for line in lines(&format!("({own})::"), template)? {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [commit, workspaces, bookmarks] = fields[..] else {
-            return Err(refuse(format!("jj printed an unexpected line: {line}")));
-        };
-        let mine = |name: &&str| branches.iter().any(|branch| branch == name);
-        let foreign = workspaces.split_whitespace().filter(|name| *name != here && !name.starts_with("review-") && !mine(name));
+        let Owners { commit, workspaces, bookmarks } = serde_json::from_str(&line)
+            .map_err(|error| refuse(format!("could not read commit ownership from jj: {error}")))?;
+        let mine = |name: &String| branches.contains(name);
+        let foreign = workspaces.iter().filter(|name| !name.starts_with("review-") && !mine(name));
         found.extend(foreign.map(|name| format!("{commit} is the working copy of workspace {name}")));
-        found.extend(bookmarks.split_whitespace().filter(|name| !mine(name)).map(|name| format!("{commit} carries the branch {name}")));
+        found.extend(bookmarks.iter().filter(|name| !mine(name)).map(|name| format!("{commit} carries the branch {name}")));
     }
     let merges = lines(&format!("(({own}):: ~ ({own})) & merges()"), NAMED)?;
     found.extend(merges.into_iter().map(|commit| format!("{commit}: merges a named branch into other work")));
