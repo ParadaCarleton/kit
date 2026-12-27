@@ -751,46 +751,58 @@ def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Ite
         server.server_close()
 
 
-@pytest.mark.parametrize("ref_change", ["remote before fetch", "local before import"])
+@pytest.mark.parametrize("ref_change", ["remote main before fetch", "remote feature before fetch", "local feature before import"])
 def test_ref_sync_keeps_the_commits_another_session_pushed(workspace: Workspace, ref_change: str) -> None:
     """Regression: a fetch that read GitHub from before a push abandoned the pushed commit and moved the work above it."""
     repo = workspace.repo
     env = workspace.env
     other = repo.parent / "other"
+    bookmark = "main" if ref_change == "remote main before fetch" else "feature"
 
     def jj(folder: Path, *words: str) -> str:
         done = run(["jj", *words], folder, env)
         assert done.returncode == 0, done.stderr
         return done.stdout
 
-    jj(repo, "workspace", "add", str(other), "-r", "main")
+    base = jj(repo, "log", "--no-graph", "-r", "main", "-T", "commit_id")
+    jj(repo, "workspace", "add", str(other), "-r", base)
     (other / "code.txt").write_text("old\n")
-    jj(other, "describe", "-m", "feature")
-    jj(other, "bookmark", "create", "feature", "-r", "@")
-    jj(other, "git", "push", "--remote", "github", "-b", "feature")
+    jj(other, "describe", "-m", "work from another workspace")
+    jj(other, "bookmark", "set" if bookmark == "main" else "create", bookmark, "-r", "@")
+    jj(other, "git", "push", "--remote", "github", "-b", bookmark)
     remote = ["git", "--git-dir", str(repo.parent / "remote.git")]
-    feature = run([*remote, "rev-parse", "feature"], repo, env)
-    feature.check_returncode()
-    before_push = feature.stdout.strip()
+    head = run([*remote, "rev-parse", bookmark], repo, env)
+    head.check_returncode()
+    before_push = head.stdout.strip()
+    if bookmark == "main":
+        jj(other, "new", base, "-m", "replacement main")
     (other / "code.txt").write_text("new\n")
-    jj(other, "git", "push", "--remote", "github", "-b", "feature")
-    jj(other, "new", "-m", "work on top")
+    if bookmark == "main":
+        jj(other, "commit", "-m", "replacement main")
+        jj(other, "bookmark", "set", "main", "--allow-backwards", "-r", "@-")
+    jj(other, "git", "push", "--remote", "github", "-b", bookmark)
+    jj(other, "new", bookmark, "-m", "work on top")
     work = jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"')
-    pushed = jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id")
+    pushed = jj(other, "log", "--no-graph", "-r", f"exactly({bookmark} & {bookmark}@github, 1)", "-T", "commit_id")
+    assert pushed != before_push
     command_env = env
-    if ref_change == "remote before fetch":
-        assert run([*remote, "update-ref", "refs/heads/feature", before_push], repo, env).returncode == 0
+    if ref_change.startswith("remote "):
+        assert run([*remote, "update-ref", f"refs/heads/{bookmark}", before_push], repo, env).returncode == 0
     else:
         rewind = (
             f'if [ "$2" = push ]; then "$TOOL" "$1" update-ref refs/remotes/github/feature {shlex.quote(before_push)} || exit; fi\n'
             'exec "$TOOL" "$@"'
         )
         command_env = wrap("git", rewind, repo.parent / "late-ref", env)
-    (repo / "added.md").write_text("edit\n")
+    if bookmark != "main":
+        (repo / "added.md").write_text("edit\n")
     done = run([str(SCRIPT), "edit", "added.md"], repo, command_env)
-    assert done.returncode == 0, done.stderr
+    if bookmark == "main":
+        assert done.returncode == 1 and "added.md has no change" in done.stderr, done.stderr
+    else:
+        assert done.returncode == 0, done.stderr
     assert jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"') == work
-    if ref_change == "remote before fetch":
+    if ref_change == "remote feature before fetch":
         assert jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id") == pushed
 
 
