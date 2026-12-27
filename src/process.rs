@@ -1,6 +1,7 @@
 //! Child processes: every failure is a value the caller handles.
 use std::fmt;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// A tool failure carries its exit code and optional diagnostic.
 #[derive(Debug)]
@@ -96,6 +97,23 @@ pub fn hushed_in<S: AsRef<str>>(directory: &std::path::Path, words: &[S]) -> Out
 /// Run `words` and drop its stdout. Its stderr goes to ours.
 pub fn quiet<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::null()).stderr(Stdio::inherit()).output()).map(drop)
+}
+
+/// Run `words`, drop its stdout and pass its stderr on. Run it again after each of `waits` while it fails with `transient` in
+/// its stderr. Such a failure must leave nothing done.
+pub fn quiet_with_retries<S: AsRef<str>>(words: &[S], transient: &str, waits: &[Duration]) -> Outcome {
+    let mut waits = waits.iter();
+    loop {
+        let result = command(words).stdout(Stdio::null()).stderr(Stdio::piped()).output();
+        let failed = result.as_ref().is_ok_and(|output| !output.status.success());
+        let stderr = result.as_ref().map_or_else(|_| String::new(), |output| String::from_utf8_lossy(&output.stderr).into_owned());
+        if failed && stderr.contains(transient) && let Some(wait) = waits.next() {
+            std::thread::sleep(*wait);
+            continue;
+        }
+        eprint!("{stderr}");
+        return finished(words, result).map(drop);
+    }
 }
 
 /// Run `words` with our stdout and stderr.

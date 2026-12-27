@@ -836,3 +836,38 @@ def test_a_server_that_never_answers_does_not_hold_the_lock(
     assert "Operation too slow" in done.stderr
     assert (done.returncode == 0) == lands, done.stderr
     assert set(run(["git", "--git-dir", str(remote), "ls-tree", "--name-only", "main"], repo, env).stdout.split()) == {"base.md"} | ({"added.md"} if lands else set())
+
+
+FETCH_FAILURES = """case "$1 $2" in
+"git fetch")
+    echo try >> {log}
+    if [ "$(wc -l < {log})" -le {failures} ]; then
+        echo "Error: {message}" >&2
+        exit 1
+    fi ;;
+esac
+exec "$TOOL" "$@"
+"""
+
+
+@pytest.mark.parametrize(
+    ("message", "failures", "tries", "lands"),
+    [
+        ("Failed to update refs: refs/jj/remote-bookmarks/github/main", 2, 3, True),
+        ("Failed to update refs: refs/jj/remote-bookmarks/github/main", 99, 5, False),
+        ("Could not connect to the remote", 1, 1, False),
+    ],
+)
+def test_a_fetch_that_lost_a_race_for_a_ref_is_tried_again(
+    workspace: Workspace, tmp_path: Path, message: str, failures: int, tries: int, lands: bool
+) -> None:
+    """Regression: a fetch failed while another workspace fetched, and the tool stopped halfway."""
+    repo, env = workspace
+    (repo / "board.md").write_text("mine\n")
+    log = tmp_path / "fetches"
+    wrapped = wrap("jj", FETCH_FAILURES.format(log=shlex.quote(str(log)), failures=failures, message=message), tmp_path / "jj-wrapper", env)
+    done = run([str(SCRIPT), "board", "board.md"], repo, wrapped)
+    assert len(log.read_text().splitlines()) == tries
+    assert (done.returncode == 0) == lands, done.stderr
+    assert ("board.md" in main_files(repo, env)) == lands
+    assert (message in done.stderr) == (not lands)

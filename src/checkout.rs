@@ -1,12 +1,25 @@
 //! The main checkout of a jj repository, which holds the branch log `branches.tsv` and the workspaces in `.worktrees/`.
-use crate::process::{Outcome, fail, quiet, read_in};
+use crate::process::{Outcome, fail, quiet, quiet_with_retries, read_in};
 use jiff::{Timestamp, tz::TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The jj options that keep commits that became unreachable in Git.
+const KEEP_UNREACHABLE: [&str; 2] = ["--config", "git.abandon-unreachable-commits=false"];
+
+/// The waits before each new try of a fetch that lost a race for a ref.
+const FETCH_WAITS: [Duration; 4] = [Duration::from_millis(200), Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
 
 /// Run jj without abandoning commits that became unreachable in Git.
 pub fn jj_preserving_commits(arguments: &[&str]) -> Outcome {
-    quiet(&[&["jj"][..], arguments, &["--config", "git.abandon-unreachable-commits=false"]].concat())
+    quiet(&[&["jj"][..], arguments, &KEEP_UNREACHABLE].concat())
+}
+
+/// Run `jj git fetch` with `options` and keep the commits that a moved remote branch leaves. Fetch again when a jj command of
+/// another workspace moved the same ref during the fetch.
+pub fn fetch_preserving_commits(options: &[&str]) -> Outcome {
+    quiet_with_retries(&[&["jj", "git", "fetch"][..], options, &KEEP_UNREACHABLE].concat(), "Failed to update refs", &FETCH_WAITS)
 }
 
 /// Run jj in `directory` without a snapshot of its working copy: one per call costs about 40 ms.

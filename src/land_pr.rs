@@ -2,7 +2,7 @@
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
-use crate::checkout::{is_review, jj_preserving_commits};
+use crate::checkout::{fetch_preserving_commits, is_review, jj_preserving_commits};
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
@@ -34,7 +34,7 @@ fn commit_at(operation: &str, revision: &str) -> Outcome<String> {
 fn fetch(remote: &str) -> Outcome {
     // Read the refs of our own push first. During the fetch, another session's command could read them and abandon.
     jj_preserving_commits(&["git", "import"])?;
-    jj_preserving_commits(&["git", "fetch", "--remote", remote])
+    fetch_preserving_commits(&["--remote", remote])
 }
 
 /// One field of a PR, read through `gh`.
