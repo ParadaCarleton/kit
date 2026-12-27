@@ -8,6 +8,7 @@ mod land_pr;
 mod main_commit;
 mod new_branch;
 mod process;
+mod rebase_onto_main;
 mod review;
 mod transcripts;
 mod wait_until;
@@ -68,6 +69,9 @@ enum Tool {
         #[arg(long, value_name = "COMMIT", value_parser = commit_id)]
         expect_head: Option<String>,
     },
+    /// Rebase your branches onto main; refuse when that would move another session's work
+    #[command(after_help = rebase_onto_main::HELP)]
+    RebaseOntoMain(rebase_onto_main::Arguments),
 }
 
 /// A full commit id.
@@ -101,6 +105,7 @@ fn main() -> ExitCode {
         Tool::Install => install::main(),
         Tool::MainCommit { message, files } => main_commit::main(&message, &files),
         Tool::LandPr { pr, expect_head } => land_pr::main(&pr.to_string(), expect_head.as_deref()),
+        Tool::RebaseOntoMain(arguments) => rebase_onto_main::main(&arguments),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

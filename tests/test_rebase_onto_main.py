@@ -1,0 +1,104 @@
+"""`rebase-onto-main` in a real jj repository: it moves the named branches, and refuses to move other work."""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import Repository
+
+
+@pytest.fixture
+def shared(repository: Repository, tmp_path: Path) -> Repository:
+    """The repository with a GitHub remote, whose main is one commit ahead of the branch `mine`."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    repository.jj("git", "remote", "add", "github", str(bare))
+    for tool, body in {"gh": "echo owner/project", "jj": f'[ "$*" = "git remote list" ] && echo github https://github.com/owner/project.git || exec {shutil.which("jj")} "$@"'}.items():
+        (repository.tools / tool).write_text(f"#!/bin/sh\n{body}\n")
+        (repository.tools / tool).chmod(0o755)
+    branch(repository, "mine")
+    (repository.root / "main.txt").write_text("newer\n")
+    repository.jj("commit", "-m", "newer main")
+    repository.jj("bookmark", "set", "main", "-r", "@-")
+    repository.jj("bookmark", "track", "main", "--remote", "github")
+    repository.jj("git", "push", "--remote", "github", "-b", "main")
+    return repository
+
+
+def branch(repository: Repository, name: str, revision: str = "main", content: str | None = None) -> Path:
+    """A workspace with one commit that carries the bookmark `name`."""
+    folder = repository.workspace(name, revision=revision, work=f"work of {name}", content=content)
+    repository.jj("bookmark", "create", name, "-r", "@-", at=folder)
+    return folder
+
+
+def on_main(repository: Repository, name: str) -> bool:
+    return repository.commit(f"main & ::{name}") != ""
+
+
+def refused(repository: Repository, *names: str, reason: str) -> None:
+    before = repository.commit("all()")
+    done = repository.tool("rebase-onto-main", *names, at=repository.path("mine"))
+    assert done.returncode == 1 and reason in done.stderr and "nothing moved" in done.stderr, done.stdout + done.stderr
+    assert repository.commit("all()") == before
+
+
+def test_it_moves_the_branch_with_its_own_and_its_reviewers_workspace(shared: Repository) -> None:
+    shared.workspace("review-tooling", revision="mine", work="a fix")
+    other = branch(shared, "unrelated")
+    unrelated = shared.commit("unrelated")
+    done = shared.tool("rebase-onto-main", "mine", at=shared.path("mine"))
+    assert done.returncode == 0 and "Push: jj git push --remote github -b mine" in done.stdout, done.stdout + done.stderr
+    assert on_main(shared, "mine") and (shared.path("mine") / "main.txt").exists()
+    assert shared.commit("unrelated") == unrelated and other.exists()
+
+
+def test_it_works_from_another_workspace(shared: Repository) -> None:
+    done = shared.tool("rebase-onto-main", "mine")
+    assert done.returncode == 0 and on_main(shared, "mine"), done.stdout + done.stderr
+
+
+def test_it_refuses_to_move_another_workspace(shared: Repository) -> None:
+    shared.workspace("theirs", revision="mine")
+    refused(shared, "mine", reason="is the working copy of workspace theirs")
+
+
+def test_it_refuses_to_move_a_branch_that_was_not_named(shared: Repository) -> None:
+    branch(shared, "stacked", revision="mine")
+    refused(shared, "mine", reason="carries the branch stacked")
+    refused(shared, "stacked", reason="carries the branch mine")
+    done = shared.tool("rebase-onto-main", "mine", "stacked", at=shared.path("mine"))
+    assert done.returncode == 0 and on_main(shared, "stacked") and shared.commit("mine & ::stacked"), done.stdout + done.stderr
+
+
+def test_it_refuses_to_move_a_merge_of_the_branch(shared: Repository) -> None:
+    shared.jj("new", "--no-edit", "mine", "main", "-m", "a merge tree")
+    refused(shared, "mine", reason="a merge tree: merges a named branch into other work")
+
+
+def test_it_moves_a_branch_that_merged_main(shared: Repository) -> None:
+    folder = shared.path("mine")
+    shared.jj("new", "mine", "main", "-m", "merge main", at=folder)
+    shared.jj("bookmark", "set", "mine", "-r", "@", at=folder)
+    shared.jj("new", at=folder)
+    done = shared.tool("rebase-onto-main", "mine", at=folder)
+    assert done.returncode == 0 and on_main(shared, "mine"), done.stdout + done.stderr
+
+
+def test_it_names_the_conflicts_and_the_operation_to_revert(shared: Repository) -> None:
+    folder = shared.path("mine")
+    (folder / "main.txt").write_text("other\n")
+    shared.jj("squash", at=folder)
+    before = shared.commit("mine")
+    done = shared.tool("rebase-onto-main", "mine", at=folder)
+    assert done.returncode == 1 and "1 commits conflict" in done.stderr and "work of mine" in done.stderr, done.stdout + done.stderr
+    revert = done.stderr.split("revert this rebase: ")[1].split()
+    assert revert[:3] == ["jj", "op", "revert"]
+    shared.jj(*revert[1:], at=folder)
+    assert shared.commit("mine") == before
+
+
+@pytest.mark.parametrize("name", ["missing", "main"])
+def test_it_refuses_a_name_that_is_no_branch(shared: Repository, name: str) -> None:
+    done = shared.tool("rebase-onto-main", name)
+    assert done.returncode != 0 and name in done.stderr, done.stdout + done.stderr

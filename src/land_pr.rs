@@ -64,14 +64,14 @@ fn github_name(url: &str) -> Option<String> {
 }
 
 /// The one Git remote that names the PR's GitHub repository; a repository can also carry mirror remotes.
-fn github_remote() -> Outcome<String> {
+pub fn github_remote() -> Outcome<String> {
     let repository = read(&["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])?.to_lowercase();
     let listing = read(&["jj", "git", "remote", "list"])?;
     let words: Vec<&str> = listing.split_whitespace().collect();
     let remotes: Vec<&str> = words.as_chunks().0.iter().filter(|[_, url]| github_name(url).as_deref() == Some(repository.as_str())).map(|[name, _]| *name).collect();
     match remotes[..] {
         [remote] => Ok(remote.to_owned()),
-        _ => Err(refuse(format!("{} git remotes name github.com/{repository} ({}); land-pr needs exactly one", remotes.len(), remotes.join(" ")))),
+        _ => Err(refuse(format!("{} git remotes name github.com/{repository} ({}); the tool needs exactly one", remotes.len(), remotes.join(" ")))),
     }
 }
 
