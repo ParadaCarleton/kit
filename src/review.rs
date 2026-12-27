@@ -141,10 +141,10 @@ impl Session<'_> {
     }
 }
 
-/// The workspace where the reviewer commits its fixes, and the head of the change they build on.
+/// The workspace where the reviewer commits its fixes, and the change ID they build on.
 struct Fixes {
     workspace: PathBuf,
-    head: String,
+    change: String,
 }
 
 impl Fixes {
@@ -156,6 +156,7 @@ impl Fixes {
         let [head] = heads[..] else {
             return Err(refuse(format!("revset {revset} has {} heads; the fixes need one change to build on", heads.len())));
         };
+        let change = run(&["jj", "--at-op", operation, "log", "--no-graph", "-r", head, "-T", "change_id"], &place.workspace)?;
         let workspace = place.repo.join(format!(".worktrees/review-{slice}"));
         if !workspace.exists() {
             fs::create_dir_all(place.repo.join(".worktrees"))?;
@@ -165,7 +166,7 @@ impl Fixes {
         }
         run(&["jj", "workspace", "update-stale"], &workspace)?;
         run(&["jj", "new", head], &workspace)?;
-        Ok(Self { workspace, head: head.to_owned() })
+        Ok(Self { workspace, change })
     }
 
     /// The folders the reviewer may write. The fix commits live in the repository's store, outside the workspace.
@@ -178,12 +179,16 @@ impl Fixes {
     fn landing(&self) -> Outcome<String> {
         // The reviewer's commits from inside its sandbox can leave the workspace stale.
         run(&["jj", "workspace", "update-stale"], &self.workspace)?;
-        let own = format!("{}..@ ~ empty()", self.head);
+        let operation = run(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"], &self.workspace)?;
+        let history = ["jj", "--at-op", &operation, "log", "--no-graph"];
+        let reviewed = format!("exactly(change_id({}) & ::@, 1)", self.change);
+        let base = run(&[&history[..], &["-r", &reviewed, "-T", "commit_id.short(12)"]].concat(), &self.workspace)?;
+        let own = format!("{reviewed}..@ ~ empty()");
         let template = r#"commit_id.short(12) ++ " " ++ description.first_line() ++ "\n""#;
-        let commits = run(&["jj", "log", "--no-graph", "-r", &own, "-T", template], &self.workspace)?;
+        let commits = run(&[&history[..], &["-r", &own, "-T", template]].concat(), &self.workspace)?;
         Ok(format!(
             "Fix commits on {} in {} (keep: build on the last; undo one: `jj revert -r COMMIT`):\n\n{}\n",
-            &self.head[..12], self.workspace.display(), if commits.is_empty() { "(none)" } else { &commits }
+            base, self.workspace.display(), if commits.is_empty() { "(none)" } else { &commits }
         ))
     }
 }

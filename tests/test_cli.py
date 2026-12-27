@@ -11,7 +11,7 @@ import pytest
 LINKS = Path(os.environ.get("TOOLS", Path(__file__).resolve().parents[1] / "target/links"))
 
 CODEX = r"""#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys
 arguments = sys.argv[1:]
 with open(os.environ["CALLS"], "a") as log:
     log.write(json.dumps({"cwd": os.getcwd(), "arguments": arguments}) + "\n")
@@ -22,6 +22,17 @@ if "--json" in arguments:
     print('{"type":"thread.started","thread_id":"thread-1"}')
 if count == 2 and os.environ.get("NO_OUTPUT_ONCE"):
     sys.exit(0)
+if count == 2 and (author_path := os.environ.get("REBASE_REVIEWED_CHANGE")):
+    author = pathlib.Path(author_path)
+    def jj(*arguments, cwd=None):
+        return subprocess.run(["jj", *arguments], cwd=cwd, check=True, text=True, stdout=subprocess.PIPE).stdout
+    reviewed = jj("log", "--no-graph", "-r", "@", "-T", "commit_id", cwd=author)
+    pathlib.Path("fix.py").write_text("fixed = True\n")
+    jj("commit", "-m", "review(demo): fix")
+    jj("new", "@-", cwd=author)
+    (author / "main.py").write_text("new_main = True\n")
+    jj("commit", "-m", "advanced main", cwd=author)
+    jj("rebase", "-b", reviewed, "-d", "@-", cwd=author)
 silent = count == 2 and os.environ.get("SILENT_ONCE")
 pathlib.Path(arguments[arguments.index("-o") + 1]).write_text("" if silent else f"answer {count}")
 """
@@ -102,6 +113,20 @@ def test_a_review_primes_a_session_then_asks_in_a_fix_workspace(repo: Path, tmp_
     assert "+x = 1" in findings.with_suffix(".diff").read_text()
     review(repo, "demo", "@")
     assert len(calls(tmp_path)) == 3  # the session is kept, so no second primer
+
+
+def test_review_lists_only_its_fixes_when_the_reviewed_change_rebases(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    subprocess.run(["jj", "describe", "-m", "reviewed change"], cwd=repo, check=True, capture_output=True)
+    monkeypatch.setenv("REBASE_REVIEWED_CHANGE", str(repo))
+    done = review(repo, "demo", "@")
+    assert done.returncode == 0, done.stderr
+    fixes = repo / ".worktrees/review-demo"
+    ancestry = subprocess.run(["jj", "log", "--no-graph", "-r", "@- | @--", "-T", 'commit_id.short(12) ++ " " ++ description'],
+                              cwd=fixes, check=True, capture_output=True, text=True)
+    fix, reviewed = ancestry.stdout.splitlines()
+    footer = Path(done.stdout.strip()).read_text().split("Fix commits on ", 1)[1]
+    assert footer.startswith(reviewed.split()[0] + " ")
+    assert footer.splitlines()[2:] == [fix]
 
 
 @pytest.mark.parametrize("silent_mode", ["SILENT_ONCE", "NO_OUTPUT_ONCE"])
