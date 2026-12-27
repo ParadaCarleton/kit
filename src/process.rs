@@ -1,6 +1,7 @@
 //! Child processes: every failure is a value the caller handles.
 use std::fmt;
-use std::process::{Command, Stdio};
+use std::io::{self, Read, Write};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 /// A tool failure carries its exit code and optional diagnostic.
@@ -99,19 +100,44 @@ pub fn quiet<S: AsRef<str>>(words: &[S]) -> Outcome {
     finished(words, command(words).stdout(Stdio::null()).stderr(Stdio::inherit()).output()).map(drop)
 }
 
+/// Forward stderr as it arrives, including prompts without a newline. Keep a copy for the retry check.
+fn forward_stderr(mut source: impl Read) -> io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(captured),
+            Ok(size) => {
+                let bytes = &buffer[..size];
+                io::stderr().write_all(bytes)?;
+                captured.extend_from_slice(bytes);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Run the command with no input or stdout. Wait for the child even if forwarding stderr fails.
+fn quiet_capture_stderr(command: &mut Command) -> io::Result<Output> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let stderr = forward_stderr(child.stderr.take().expect("stderr is piped"));
+    let status = child.wait()?;
+    Ok(Output { status, stdout: Vec::new(), stderr: stderr? })
+}
+
 /// Run `words`, drop its stdout and pass its stderr on. Run it again after each of `waits` while it fails with `transient` in
 /// its stderr. Such a failure must leave nothing done.
 pub fn quiet_with_retries<S: AsRef<str>>(words: &[S], transient: &str, waits: &[Duration]) -> Outcome {
     let mut waits = waits.iter();
     loop {
-        let result = command(words).stdout(Stdio::null()).stderr(Stdio::piped()).output();
-        let failed = result.as_ref().is_ok_and(|output| !output.status.success());
-        let stderr = result.as_ref().map_or_else(|_| String::new(), |output| String::from_utf8_lossy(&output.stderr).into_owned());
-        if failed && stderr.contains(transient) && let Some(wait) = waits.next() {
+        let result = quiet_capture_stderr(&mut command(words));
+        if result.as_ref().is_ok_and(|output| !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(transient))
+            && let Some(wait) = waits.next()
+        {
             std::thread::sleep(*wait);
             continue;
         }
-        eprint!("{stderr}");
         return finished(words, result).map(drop);
     }
 }

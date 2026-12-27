@@ -870,4 +870,28 @@ def test_a_fetch_that_lost_a_race_for_a_ref_is_tried_again(
     assert len(log.read_text().splitlines()) == tries
     assert (done.returncode == 0) == lands, done.stderr
     assert ("board.md" in main_files(repo, env)) == lands
-    assert (message in done.stderr) == (not lands)
+    assert done.stderr.count(message) == min(failures, tries)
+
+
+def test_fetch_passes_on_a_prompt_before_it_exits(workspace: Workspace, tmp_path: Path) -> None:
+    repo, env = workspace
+    (repo / "board.md").write_text("mine\n")
+    diagnostics = tmp_path / "stderr"
+    wait_for_prompt = f"""if [ "$1 $2" = "git fetch" ]; then
+    printf '%s' 'Fetch prompt' >&2
+    for attempt in 1 2 3 4 5; do
+        case "$(cat {shlex.quote(str(diagnostics))})" in
+            *"Fetch prompt"*) exec "$TOOL" "$@" ;;
+        esac
+        sleep 1
+    done
+    exit 9
+fi
+exec "$TOOL" "$@"
+"""
+    wrapped = wrap("jj", wait_for_prompt, tmp_path / "jj-wrapper", env)
+    with diagnostics.open("w") as stderr:
+        done = subprocess.run([str(SCRIPT), "board", "board.md"], cwd=repo, env=wrapped,
+                              stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=30, check=False)
+    assert done.returncode == 0, diagnostics.read_text()
+    assert "board.md" in main_files(repo, env)
