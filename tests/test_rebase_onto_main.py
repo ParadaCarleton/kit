@@ -1,4 +1,5 @@
 """`rebase-onto-main` in a real jj repository: it moves the named branches, and refuses to move other work."""
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -135,3 +136,24 @@ def test_a_refused_rebase_preserves_work_on_the_previous_remote_main(shared: Rep
     after = shared.jj("--ignore-working-copy", "log", "--no-graph", "-r", "other-work@", "-T", "commit_id").strip()
     assert after == before
     assert (folder / "main.txt").read_text() == "newer\n"
+
+
+@pytest.mark.parametrize("change", ["bookmark moves", "bookmark appears", "workspace appears"])
+def test_it_rechecks_ownership_in_the_rebase_transaction(shared: Repository, change: str) -> None:
+    before = shared.commit("mine")
+    shared.jj("new", "--no-edit", "main-", "-m", "replacement")
+    replacement = shared.commit('description(exact:"replacement\\n")')
+    command = {
+        "bookmark moves": f'bookmark set mine --allow-backwards -r {replacement}',
+        "bookmark appears": 'bookmark create late -r mine',
+        "workspace appears": f'workspace add --name late -r mine {shlex.quote(str(shared.path("late")))}',
+    }[change]
+    wrapper = shared.tools / "jj"
+    original = wrapper.read_text()
+    executable = shutil.which("jj")
+    assert executable is not None
+    inject = f'if [ "$1" = rebase ]; then {shlex.quote(executable)} {command} || exit; fi\n'
+    wrapper.write_text(original.replace("#!/bin/sh\n", f"#!/bin/sh\n{inject}", 1))
+    done = shared.tool("rebase-onto-main", "mine", at=shared.path("mine"))
+    assert done.returncode == 1 and "expected 0 revisions" in done.stderr, done.stdout + done.stderr
+    assert shared.commit("mine") == (replacement if change == "bookmark moves" else before)

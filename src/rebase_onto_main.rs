@@ -34,10 +34,23 @@ fn refuse(message: impl AsRef<str>) -> Failure {
     fail(1, format!("rebase-onto-main: {}", message.as_ref()))
 }
 
-/// One line of `template` for each commit of `revset`.
-fn lines(revset: &str, template: &str) -> Outcome<Vec<String>> {
-    let text = read(&["jj", "--ignore-working-copy", "log", "--no-graph", "-r", revset, "-T", &format!(r#"{template} ++ "\n""#)])?;
+/// Read one line for each commit in `revset` at `operation`.
+fn lines(operation: &str, revset: &str, template: &str) -> Outcome<Vec<String>> {
+    let text = read(&["jj", "--at-op", operation, "log", "--no-graph", "-r", revset, "-T", &format!(r#"{template} ++ "\n""#)])?;
     Ok(text.lines().map(str::to_owned).collect())
+}
+
+fn latest_operation() -> Outcome<String> {
+    read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])
+}
+
+/// Read the target of a single, unambiguous bookmark.
+fn bookmark_target(operation: &str, revset: &str, name: &str) -> Outcome<String> {
+    let commits = lines(operation, revset, "commit_id")?;
+    let [commit] = commits.as_slice() else {
+        return Err(refuse(format!("{name} names no single commit; nothing moved")));
+    };
+    Ok(commit.clone())
 }
 
 const NAMED: &str = r#"commit_id.short() ++ " " ++ description.first_line()"#;
@@ -50,13 +63,13 @@ struct Owners {
 }
 
 /// Why each commit that the rebase would move belongs to somebody else.
-fn others_work(own: &str, branches: &[String]) -> Outcome<Vec<String>> {
+fn others_work(operation: &str, own: &str, branches: &[String]) -> Outcome<Vec<String>> {
     let template = concat!(
         r#"json({"commit" => commit_id.short(), "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
         r#" "bookmarks" => local_bookmarks.map(|mark| mark.name())})"#,
     );
     let mut found = Vec::new();
-    for line in lines(&format!("({own})::"), template)? {
+    for line in lines(operation, &format!("({own})::"), template)? {
         let Owners { commit, workspaces, bookmarks } = serde_json::from_str(&line)
             .map_err(|error| refuse(format!("could not read commit ownership from jj: {error}")))?;
         let mine = |name: &String| branches.contains(name);
@@ -64,7 +77,7 @@ fn others_work(own: &str, branches: &[String]) -> Outcome<Vec<String>> {
         found.extend(foreign.map(|name| format!("{commit} is the working copy of workspace {name}")));
         found.extend(bookmarks.iter().filter(|name| !mine(name)).map(|name| format!("{commit} carries the branch {name}")));
     }
-    let merges = lines(&format!("(({own}):: ~ ({own})) & merges()"), NAMED)?;
+    let merges = lines(operation, &format!("(({own}):: ~ ({own})) & merges()"), NAMED)?;
     found.extend(merges.into_iter().map(|commit| format!("{commit}: merges a named branch into other work")));
     Ok(found)
 }
@@ -76,21 +89,36 @@ pub fn main(arguments: &Arguments) -> Outcome {
     quiet(&["jj", "--ignore-working-copy", "git", "fetch", "--remote", &remote, "--branch", "main",
         "--config", "git.abandon-unreachable-commits=false",
     ])?;
-    let onto = format!("main@{remote}");
-    let marks: Vec<String> = branches.iter().map(|branch| format!(r#"bookmarks(exact:"{branch}")"#)).collect();
-    for (branch, mark) in branches.iter().zip(&marks) {
-        if lines(mark, "commit_id")?.len() != 1 {
-            return Err(refuse(format!("{branch} names no single commit; nothing moved")));
-        }
+    read(&["jj", "log", "--no-graph", "-r", "@", "-T", "commit_id"])?;
+    let operation = latest_operation()?;
+    let main = format!("remote_bookmarks(exact:main, remote=exact:{})", serde_json::json!(remote));
+    let onto = bookmark_target(&operation, &main, &format!("main@{remote}"))?;
+    let patterns: Vec<String> = branches.iter().map(|branch| format!("exact:{}", serde_json::json!(branch))).collect();
+    let mut pinned = vec![format!("exactly(exactly({main}, 1) ~ {onto}, 0)")];
+    let mut heads = Vec::new();
+    for (branch, pattern) in branches.iter().zip(&patterns) {
+        let mark = format!("bookmarks({pattern})");
+        let head = bookmark_target(&operation, &mark, branch)?;
+        pinned.push(format!("exactly(exactly({mark}, 1) ~ {head}, 0)"));
+        heads.push(head);
     }
-    let own = format!("{onto}..({})", marks.join(" | "));
-    let others = others_work(&own, branches)?;
+    let own = format!("{onto}..({})", heads.join(" | "));
+    let others = others_work(&operation, &own, branches)?;
     if !others.is_empty() {
         return Err(refuse(format!("the rebase would move other work; nothing moved:\n  {}", others.join("\n  "))));
     }
+    let scope = format!("({own})::");
+    let foreign_marks = format!("bookmarks(~({}))", patterns.join(" | "));
+    // Recheck the plan as part of the rebase, after jj loads its transaction and snapshots this workspace.
+    pinned.push(format!("exactly(({scope}) ~ at_operation({operation}, {scope}), 0)"));
+    pinned.push(format!("exactly((({scope}) & working_copies()) ~ at_operation({operation}, working_copies()), 0)"));
+    pinned.push(format!("exactly(({scope}) & {foreign_marks}, 0)"));
+    let source = format!("roots({own}) | {}", pinned.join(" | "));
     let run = token("rebase-onto-main");
-    show(&["jj", "rebase", "-s", &format!("roots({own})"), "-d", &onto, "--config", &format!("rebase-onto-main.token='{run}'")])?;
-    let conflicts = lines(&format!("({own}) & conflicts()"), NAMED)?;
+    show(&["jj", "rebase", "-s", &source, "-d", &onto, "--config", &format!("rebase-onto-main.token='{run}'")])?;
+    let current = latest_operation()?;
+    let marks = patterns.iter().map(|pattern| format!("bookmarks({pattern})")).collect::<Vec<_>>().join(" | ");
+    let conflicts = lines(&current, &format!("({onto}..({marks})) & conflicts()"), NAMED)?;
     if !conflicts.is_empty() {
         let template = format!(r#"if({}, id.short() ++ "\n")"#, carries(&run));
         let operations = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1000", "-T", &template])?;
