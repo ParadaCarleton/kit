@@ -2,7 +2,7 @@
 //!
 //! `jj rebase` takes every descendant along: other workspaces' working copies, other branches and merges that stand on the
 //! branch. This tool lists them and changes nothing instead.
-use crate::checkout::jj_preserving_commits;
+use crate::checkout::{is_review, jj_preserving_commits};
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, read, show, token};
 use clap::Args;
@@ -93,7 +93,7 @@ fn others_work(operation: &str, own: &str, branches: &[String]) -> Outcome<Vec<S
         let Owners { commit, workspaces, bookmarks } = serde_json::from_str(&line)
             .map_err(|error| refuse(format!("could not read commit ownership from jj: {error}")))?;
         let mine = |name: &String| branches.contains(name);
-        let foreign = workspaces.iter().filter(|name| !name.starts_with("review-") && !mine(name));
+        let foreign = workspaces.iter().filter(|name| !is_review(name) && !mine(name));
         found.extend(foreign.map(|name| format!("{commit} is the working copy of workspace {name}")));
         found.extend(bookmarks.iter().filter(|name| !mine(name)).map(|name| format!("{commit} carries the branch {name}")));
     }

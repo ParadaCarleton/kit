@@ -2,7 +2,7 @@
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
-use crate::checkout::jj_preserving_commits;
+use crate::checkout::{is_review, jj_preserving_commits};
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
@@ -94,10 +94,11 @@ struct Landing {
 
 impl Rebase {
     /// Rebase the branch of `revision` onto main.
-    fn run(revision: &str, base: &str, on_main: bool) -> Outcome<Self> {
+    fn run(revision: &str, base: &str, on_main: bool, reviews: &[String]) -> Outcome<Self> {
         let rebase = Self { before: read(&["jj", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?, token: token("land-pr") };
         if !on_main {
-            let source = format!("{revision} | exactly(({}) ~ @, 0)", work_to_keep(base, revision));
+            let movable = std::iter::once("@").chain(reviews.iter().map(String::as_str)).collect::<Vec<_>>().join(" | ");
+            let source = format!("{revision} | exactly(({}) ~ ({movable}), 0)", work_to_keep(base, revision));
             show(&["jj", "rebase", "-b", &source, "-d", base, "--config", &format!("land-pr.rebase-token='{}'", rebase.token)])?;
         }
         Ok(rebase)
@@ -216,10 +217,35 @@ fn resting_on(branch: &str) -> String {
     format!(r#"({branch}+ & empty() & description(exact:"") ~ merges() ~ parents(all()) ~ (bookmarks() | remote_bookmarks() | tags()))"#)
 }
 
-/// List the other workspaces a rebase would move.
-fn work_above(heads: &Heads) -> Outcome<String> {
-    log(&work_to_keep(&heads.base, &heads.branch),
-        r#"working_copies.filter(|workspace| !workspace.current_workspace()).map(|workspace| workspace.name() ++ "@\n").join("")"#)
+/// A commit that other workspaces have checked out above the branch.
+#[derive(serde::Deserialize)]
+struct Held {
+    commit: String,
+    workspaces: Vec<String>,
+    /// No change, description or bookmark. The files can still have unsnapshotted edits.
+    resting: bool,
+}
+
+/// List the commits of other workspaces that a rebase would move: the reviewers' and the rest.
+fn work_above(heads: &Heads) -> Outcome<(Vec<Held>, Vec<Held>)> {
+    let template = concat!(
+        r#"json({"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
+        r#" "resting" => empty && description == "" && !local_bookmarks}) ++ "\n""#,
+    );
+    let held: Vec<Held> = log(&work_to_keep(&heads.base, &heads.branch), template)?
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(|error| refuse(format!("could not read commit ownership from jj: {error}"))))
+        .collect::<Outcome<_>>()?;
+    Ok(held.into_iter().filter(|held| !held.workspaces.is_empty()).partition(|held| held.workspaces.iter().all(|name| is_review(name))))
+}
+
+/// The numbers of the open PRs whose base is `bookmark`.
+fn stacked_prs(bookmark: &str) -> Outcome<Vec<String>> {
+    let numbers = read(&[
+        "gh", "api", "--method", "GET", "--paginate", "repos/{owner}/{repo}/pulls",
+        "-f", &format!("base={bookmark}"), "-f", "state=open", "-q", ".[].number",
+    ])?;
+    Ok(numbers.split_whitespace().map(str::to_owned).collect())
 }
 
 /// Move the bookmark from `old` to `new`.
@@ -253,23 +279,35 @@ fn copy_branch(heads: &Heads) -> Outcome<String> {
 }
 
 /// Rebase the PR's branch onto main, push it and return its new commit. When another workspace has work above the branch,
-/// land a copy: that work keeps its commits, and its owner moves it.
+/// land a copy: that work keeps its commits, and its owner moves it. A copy cuts off the PRs stacked on the branch, so refuse
+/// it when only resting workspaces are in the way.
 fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
     let Heads { operation, base, branch, published } = heads;
     let on_main = !log(&format!("{branch} & {base}::"), "commit_id")?.is_empty();
-    let workspaces = if on_main { String::new() } else { work_above(heads)? };
+    let (reviews, others) = if on_main { (Vec::new(), Vec::new()) } else { work_above(heads)? };
+    let workspaces: Vec<&str> = others.iter().flat_map(|held| &held.workspaces).map(String::as_str).collect();
     if workspaces.is_empty() {
-        return rebase_and_push(heads, git_directory, remote, bookmark, on_main);
+        let reviews: Vec<String> = reviews.into_iter().map(|held| held.commit).collect();
+        return rebase_and_push(heads, git_directory, remote, bookmark, on_main, &reviews);
+    }
+    if others.iter().all(|held| held.resting) {
+        let stacked = stacked_prs(bookmark)?;
+        if !stacked.is_empty() {
+            return Err(refuse(format!(
+                "empty workspaces stand on {bookmark} and would split it from its stacked PRs {}; nothing pushed. Run `jj new main` in each, or forget it: {}",
+                stacked.join(", "), workspaces.join(", ")
+            )));
+        }
     }
     let copy = copy_branch(heads)?;
     move_bookmark(bookmark, branch, &copy)?;
     let copied = Heads { operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
     let pushed = move_resting_workspace(branch, &copy)
-        .and_then(|()| rebase_and_push(&copied, git_directory, remote, bookmark, false));
+        .and_then(|()| rebase_and_push(&copied, git_directory, remote, bookmark, false, &[]));
     match pushed {
         Ok(landing) => {
-            for workspace in workspaces.lines() {
-                println!("land-pr: {workspace} keeps its commits on the old branch.");
+            for workspace in workspaces {
+                println!("land-pr: {workspace}@ keeps its commits on the old branch.");
             }
             Ok(landing)
         }
@@ -291,10 +329,10 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
 }
 
 /// Rebase the branch onto main with everything above it, check it, push it to the branch and return its new commit.
-fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str, on_main: bool) -> Outcome<String> {
+fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str, on_main: bool, reviews: &[String]) -> Outcome<String> {
     let Heads { operation, base, branch: revision, published } = heads;
     let remote_bookmark = format!("{bookmark}@{remote}");
-    let rebase = Rebase::run(revision, base, on_main)?;
+    let rebase = Rebase::run(revision, base, on_main, reviews)?;
     let candidate = if on_main {
         Landing { operation: operation.clone(), commit: revision.clone() }
     } else {
@@ -401,14 +439,10 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
 
     // GitHub closes a PR whose base branch is deleted, so stacked PRs move to main first.
     let mut stacked_heads = Vec::new();
-    let stacked_prs = read(&[
-        "gh", "api", "--method", "GET", "--paginate", "repos/{owner}/{repo}/pulls",
-        "-f", &format!("base={bookmark}"), "-f", "state=open", "-q", ".[].number",
-    ])?;
-    for stacked in stacked_prs.split_whitespace() {
-        quiet(&["gh", "pr", "edit", stacked, "--base", "main"])?;
+    for stacked in stacked_prs(bookmark)? {
+        quiet(&["gh", "pr", "edit", &stacked, "--base", "main"])?;
         println!("retargeted PR {stacked} to main");
-        stacked_heads.push(field(stacked, "headRefName", ".headRefName")?);
+        stacked_heads.push(field(&stacked, "headRefName", ".headRefName")?);
     }
     // The lease deletes only a branch still at the landed commit; the fetch then drops an unmoved local bookmark.
     let deletion = show(&["git", &git_directory, "push", &format!("--force-with-lease={branch}:{landing}"), remote, &format!(":{branch}")]);

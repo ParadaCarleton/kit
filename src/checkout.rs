@@ -14,6 +14,11 @@ pub fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {
     Ok(String::from_utf8_lossy(&read_in(directory, &[&["jj", "--ignore-working-copy"], words].concat())?).trim().to_owned())
 }
 
+/// Whether a workspace belongs to a reviewer. Its commits follow the branch that it reviews.
+pub fn is_review(workspace: &str) -> bool {
+    workspace.starts_with("review-")
+}
+
 /// The main checkout of the repository around `start`: the directory whose `.jj/repo` is a directory.
 pub fn main_checkout(start: &Path) -> Outcome<PathBuf> {
     let here = PathBuf::from(jj(start, &["root"])?);

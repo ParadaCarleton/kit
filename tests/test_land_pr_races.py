@@ -320,3 +320,31 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         assert jj("log", "--no-graph", "-r", "main..@-", "-T", "commit_id", folder="work") == ""
         jj("rebase", "--skip-emptied", "-b", "@", "-d", "main")
         assert jj("log", "--no-graph", "-r", "main..@", "-T", 'description.first_line() ++ if(conflict, " conflict") ++ "\\n"') == "stacked"
+
+
+@pytest.mark.parametrize("workspace", ["review-feature", "resting"])
+def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: str) -> None:
+    """Regression: empty workspaces above a branch made the landing push a copy, and the next PR of the stack conflicted with main."""
+    def prepare(run: RunCommand) -> None:
+        work = tmp_path / "work"
+        run("jj", "workspace", "add", "--name", workspace, "-r", "feature", str(tmp_path / "beside"), folder=work)
+        run("jj", "new", "feature", folder=work)
+        (work / "stacked.md").write_text("stacked\n")
+        run("jj", "commit", "-m", "stacked", folder=work)
+        run("jj", "bookmark", "create", "stacked", "-r", "@-", folder=work)
+        run("jj", "git", "push", "--remote", "github", "-b", "stacked", folder=work)
+        (tmp_path / "stacked-pr").touch()
+        advance_main(run, tmp_path / "other", "other.md")
+
+    landing = land(tmp_path, 0, "unused.md", prepare=prepare)
+    if workspace == "resting":
+        assert landing.run.returncode == 1, landing.run.stdout
+        assert "would split it from its stacked PRs 307; nothing pushed" in landing.run.stderr and landing.run.stderr.rstrip().endswith("resting")
+        assert landing.main_subjects == ["other", "start"] and landing.remote_head == landing.validated_head
+    else:
+        assert landing.run.returncode == 0, landing.run.stderr
+        assert landing.main_subjects == ["feature", "other", "start"]
+        assert "still shows the landed commits" not in landing.run.stdout
+        unlanded = subprocess.run(["jj", "log", "--no-graph", "-r", "main..stacked", "-T", "description"], cwd=tmp_path / "work",
+                                  env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
+        assert unlanded.stdout == "stacked\n"
