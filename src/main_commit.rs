@@ -219,7 +219,7 @@ fn separate_copies(target: &str) -> Outcome {
 }
 
 fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
-    quiet(&[&["jj", "git", "fetch", "--remote", "github"][..], &KEEP_COMMITS].concat())?;
+    quiet(&[&["jj", "git", "fetch", "--remote", "github", "--branch", "main"][..], &KEEP_COMMITS].concat())?;
     let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
     let files: Vec<Named> = paths
         .iter()

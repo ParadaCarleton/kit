@@ -772,11 +772,13 @@ def test_a_late_fetch_keeps_the_commits_another_session_pushed(workspace: tuple[
     jj(other, "git", "push", "--remote", "github", "-b", "feature")
     jj(other, "new", "-m", "work on top")
     work = jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"')
+    pushed = jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id")
     assert run([*remote, "update-ref", "refs/heads/feature", before_push], repo, env).returncode == 0
     (repo / "added.md").write_text("edit\n")
     done = run([str(SCRIPT), "edit", "added.md"], repo, env)
     assert done.returncode == 0, done.stderr
     assert jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"') == work
+    assert jj(other, "log", "--no-graph", "-r", "exactly(feature & feature@github, 1)", "-T", "commit_id") == pushed
 
 
 @pytest.mark.parametrize(("silent", "lands"), [
