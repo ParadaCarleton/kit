@@ -49,7 +49,7 @@ def test_it_moves_the_branch_with_its_own_and_its_reviewers_workspace(shared: Re
     other = branch(shared, "unrelated")
     unrelated = shared.commit("unrelated")
     done = shared.tool("rebase-onto-main", "mine", at=shared.path("mine"))
-    assert done.returncode == 0 and "Push: jj git push --remote github -b mine" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 0 and "Push: jj git push --remote='github' -b 'exact:mine'" in done.stdout, done.stdout + done.stderr
     assert on_main(shared, "mine") and (shared.path("mine") / "main.txt").exists()
     assert shared.commit("unrelated") == unrelated and other.exists()
 
@@ -171,3 +171,13 @@ def test_it_rechecks_ownership_in_the_rebase_transaction(shared: Repository, cha
     done = shared.tool("rebase-onto-main", "mine", at=shared.path("mine"))
     assert done.returncode == 1 and "expected 0 revisions" in done.stderr, done.stdout + done.stderr
     assert shared.commit("mine") == (replacement if change == "bookmark moves" else before)
+
+
+def test_push_hint_quotes_the_bookmark_as_a_literal_shell_word(shared: Repository) -> None:
+    name = "cost$USD's"
+    folder = branch(shared, name, revision="main-")
+    done = shared.tool("rebase-onto-main", name, at=folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+    command = next(line.removeprefix("Push: ") for line in done.stdout.splitlines() if line.startswith("Push: "))
+    arguments = subprocess.run(["sh", "-c", f"set -- {command}\nprintf '%s\\n' \"$@\""], check=True, capture_output=True, text=True)
+    assert arguments.stdout.splitlines() == ["jj", "git", "push", "--remote=github", "-b", f"exact:{name}"]

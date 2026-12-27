@@ -34,6 +34,11 @@ fn refuse(message: impl AsRef<str>) -> Failure {
     fail(1, format!("rebase-onto-main: {}", message.as_ref()))
 }
 
+/// Quote one word for a pasted shell command.
+fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// Read one line for each commit in `revset` at `operation`.
 fn lines(operation: &str, revset: &str, template: &str) -> Outcome<Vec<String>> {
     let text = read(&["jj", "--at-op", operation, "log", "--no-graph", "-r", revset, "-T", &format!(r#"{template} ++ "\n""#)])?;
@@ -141,7 +146,7 @@ pub fn main(arguments: &Arguments) -> Outcome {
         });
         return Err(refuse(format!("{} commits conflict:\n  {}{revert}", conflicts.len(), conflicts.join("\n  "))));
     }
-    let flags: Vec<String> = branches.iter().map(|branch| format!("-b {branch}")).collect();
-    println!("Push: jj git push --remote {remote} {}", flags.join(" "));
+    let flags: Vec<String> = branches.iter().map(|branch| format!("-b {}", shell_word(&format!("exact:{branch}")))).collect();
+    println!("Push: jj git push --remote={} {}", shell_word(&remote), flags.join(" "));
     Ok(())
 }
