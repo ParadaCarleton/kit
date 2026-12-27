@@ -73,7 +73,9 @@ pub fn main(arguments: &Arguments) -> Outcome {
     limit_silent_http()?;
     let branches = &arguments.branches;
     let remote = github_remote("rebase-onto-main")?;
-    quiet(&["jj", "git", "fetch", "--remote", &remote, "--branch", "main"])?;
+    quiet(&["jj", "--ignore-working-copy", "git", "fetch", "--remote", &remote, "--branch", "main",
+        "--config", "git.abandon-unreachable-commits=false",
+    ])?;
     let onto = format!("main@{remote}");
     let marks: Vec<String> = branches.iter().map(|branch| format!(r#"bookmarks(exact:"{branch}")"#)).collect();
     for (branch, mark) in branches.iter().zip(&marks) {

@@ -123,3 +123,15 @@ def test_remote_discovery_errors_name_this_command(shared: Repository) -> None:
     done = shared.tool("rebase-onto-main", "mine")
     assert done.returncode == 1, done.stderr
     assert done.stderr.startswith("rebase-onto-main: 0 git remotes name github.com/other/project")
+
+
+def test_a_refused_rebase_preserves_work_on_the_previous_remote_main(shared: Repository, tmp_path: Path) -> None:
+    folder = shared.workspace("other-work", revision="main", work="work on previous main")
+    before = shared.commit("other-work@")
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", f"--git-dir={bare}", "update-ref", "refs/heads/main", shared.base], check=True)
+    done = shared.tool("rebase-onto-main", "missing", at=shared.path("mine"))
+    assert done.returncode == 1 and "missing names no single commit" in done.stderr, done.stderr
+    after = shared.jj("--ignore-working-copy", "log", "--no-graph", "-r", "other-work@", "-T", "commit_id").strip()
+    assert after == before
+    assert (folder / "main.txt").read_text() == "newer\n"
