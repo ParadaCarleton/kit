@@ -362,6 +362,9 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
         unlanded = subprocess.run(["jj", "log", "--no-graph", "-r", "main..stacked", "-T", "description"], cwd=tmp_path / "work",
                                   env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
         assert unlanded.stdout == "stacked\n"
+        published = subprocess.run(["git", f"--git-dir={tmp_path / 'server.git'}", "log", "--format=%s", "main..stacked"],
+                                   check=True, capture_output=True, text=True)
+        assert published.stdout == "stacked\n"
 
 
 def test_landing_preserves_a_reviewer_on_a_sibling_line(tmp_path: Path) -> None:
