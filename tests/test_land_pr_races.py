@@ -325,13 +325,17 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         assert jj("log", "--no-graph", "-r", "main..@", "-T", 'description.first_line() ++ if(conflict, " conflict") ++ "\\n"') == "stacked"
 
 
-@pytest.mark.parametrize("workspace", ["review-feature", "resting"])
+@pytest.mark.parametrize("workspace", ["review-feature", "resting", "shared"])
 def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: str) -> None:
     """Regression: empty workspaces above a branch made the landing push a copy, and the next PR of the stack conflicted with main."""
     def prepare(run: RunCommand) -> None:
         work = tmp_path / "work"
-        run("jj", "workspace", "add", "--name", workspace, "-r", "feature", str(tmp_path / "beside"), folder=work)
-        if workspace == "resting":
+        name = "review-feature" if workspace == "shared" else workspace
+        run("jj", "workspace", "add", "--name", name, "-r", "feature", str(tmp_path / "beside"), folder=work)
+        if workspace == "shared":
+            run("jj", "workspace", "add", "--name", "resting", "-r", "feature", str(tmp_path / "shared"), folder=work)
+            run("jj", "edit", "review-feature@", folder=tmp_path / "shared")
+        if workspace != "review-feature":
             (tmp_path / "beside/edit.md").write_text("unsnapshotted edit\n")
         run("jj", "new", "feature", folder=work)
         (work / "stacked.md").write_text("stacked\n")
@@ -342,9 +346,9 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
         advance_main(run, tmp_path / "other", "other.md")
 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
-    if workspace == "resting":
+    if workspace != "review-feature":
         assert landing.run.returncode == 1, landing.run.stdout
-        assert "would split it from its stacked PRs 307; nothing pushed" in landing.run.stderr and landing.run.stderr.rstrip().endswith("resting")
+        assert "would split it from its stacked PRs 307; nothing pushed" in landing.run.stderr and "resting" in landing.run.stderr
         assert "check for edits" in landing.run.stderr and "forget" not in landing.run.stderr
         assert (tmp_path / "beside/edit.md").read_text() == "unsnapshotted edit\n"
         assert landing.main_subjects == ["other", "start"] and landing.remote_head == landing.validated_head

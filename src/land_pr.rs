@@ -227,20 +227,33 @@ struct Held {
     follows_branch: bool,
 }
 
+#[derive(Default)]
+struct HeldWork {
+    reviewers: Vec<String>,
+    others: Vec<Held>,
+}
+
 /// List the commits of other workspaces that a rebase would move: the reviewers' and the rest.
-fn work_above(heads: &Heads) -> Outcome<(Vec<Held>, Vec<Held>)> {
+fn work_above(heads: &Heads) -> Outcome<HeldWork> {
     let resting = serde_json::json!(resting_on(&heads.branch));
     let followers = serde_json::json!(format!("{}::", heads.branch));
     let template = format!(concat!(
         r#"json({{"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
         r#" "resting" => self.contained_in({}), "follows_branch" => self.contained_in({})}}) ++ "\n""#,
     ), resting, followers);
-    let held: Vec<Held> = log(&work_to_keep(&heads.base, &heads.branch), &template)?
-        .lines()
-        .map(|line| serde_json::from_str(line).map_err(|error| refuse(format!("could not read commit ownership from jj: {error}"))))
-        .collect::<Outcome<_>>()?;
-    Ok(held.into_iter().filter(|held| !held.workspaces.is_empty())
-        .partition(|held| held.follows_branch && held.workspaces.iter().all(|name| is_review(name))))
+    let mut work = HeldWork::default();
+    for line in log(&work_to_keep(&heads.base, &heads.branch), &template)?.lines() {
+        let held: Held = serde_json::from_str(line).map_err(|error| refuse(format!("could not read commit ownership from jj: {error}")))?;
+        if held.workspaces.is_empty() {
+            continue;
+        }
+        if held.follows_branch && held.workspaces.iter().all(|name| is_review(name)) {
+            work.reviewers.push(held.commit);
+        } else {
+            work.others.push(held);
+        }
+    }
+    Ok(work)
 }
 
 /// The numbers of the open PRs whose base is `bookmark`.
@@ -288,11 +301,10 @@ fn copy_branch(heads: &Heads) -> Outcome<String> {
 fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
     let Heads { operation, base, branch, published } = heads;
     let on_main = !log(&format!("{branch} & {base}::"), "commit_id")?.is_empty();
-    let (reviews, others) = if on_main { (Vec::new(), Vec::new()) } else { work_above(heads)? };
+    let HeldWork { reviewers, others } = if on_main { HeldWork::default() } else { work_above(heads)? };
     let workspaces: Vec<&str> = others.iter().flat_map(|held| &held.workspaces).map(String::as_str).collect();
     if workspaces.is_empty() {
-        let reviews: Vec<String> = reviews.into_iter().map(|held| held.commit).collect();
-        return rebase_and_push(heads, git_directory, remote, bookmark, on_main, &reviews);
+        return rebase_and_push(heads, git_directory, remote, bookmark, on_main, &reviewers);
     }
     if others.iter().all(|held| held.resting) {
         let stacked = stacked_prs(bookmark)?;
