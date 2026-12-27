@@ -310,7 +310,7 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
         let stacked = stacked_prs(bookmark)?;
         if !stacked.is_empty() {
             return Err(refuse(format!(
-                "workspaces recorded as empty stand on {bookmark} and would split it from its stacked PRs {}; nothing pushed. Ask their owners to check for edits and move them before retrying: {}",
+                "workspaces recorded as empty stand on {bookmark} and would split it from its stacked PRs {}. The last fetched head of {bookmark} was {published}. Ask their owners to check for edits and move them before retrying: {}",
                 stacked.join(", "), workspaces.join(", ")
             )));
         }

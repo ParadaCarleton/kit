@@ -65,6 +65,9 @@ case "$*" in *:refs/heads/main)
       (cd "$STUB/other" && "$REAL_GIT" fetch -q origin feature && "$REAL_GIT" switch -q --detach FETCH_HEAD &&
         "$REAL_GIT" commit -qm "new feature head" --allow-empty && "$REAL_GIT" push -q origin HEAD:refs/heads/feature) || exit 9
     fi
+    if [ -f "$STUB/resting-on-retry" ]; then
+      "$REAL_JJ" workspace add --name resting -r feature "$STUB/resting" || exit 9
+    fi
   fi ;;
 esac
 exec "$REAL_GIT" "$@"
@@ -348,7 +351,7 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
     landing = land(tmp_path, 0, "unused.md", prepare=prepare)
     if workspace != "review-feature":
         assert landing.run.returncode == 1, landing.run.stdout
-        assert "would split it from its stacked PRs 307; nothing pushed" in landing.run.stderr and "resting" in landing.run.stderr
+        assert "would split it from its stacked PRs 307" in landing.run.stderr and "resting" in landing.run.stderr
         assert "check for edits" in landing.run.stderr and "forget" not in landing.run.stderr
         assert (tmp_path / "beside/edit.md").read_text() == "unsnapshotted edit\n"
         assert landing.main_subjects == ["other", "start"] and landing.remote_head == landing.validated_head
@@ -400,3 +403,21 @@ def test_landing_refuses_a_rebase_that_conflicts_in_the_reviewer_checkout(tmp_pa
     current = subprocess.run(["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], cwd=reviewer,
                              env=os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}, check=True, capture_output=True, text=True)
     assert current.stdout == original.read_text()
+
+
+def test_resting_workspace_refusal_on_retry_names_the_already_published_head(tmp_path: Path) -> None:
+    def prepare(run: RunCommand) -> None:
+        work = tmp_path / "work"
+        (work / "stacked.md").write_text("stacked\n")
+        run("jj", "commit", "-m", "stacked", folder=work)
+        run("jj", "bookmark", "create", "stacked", "-r", "@-", folder=work)
+        run("jj", "git", "push", "--remote", "github", "-b", "stacked", folder=work)
+        (tmp_path / "stacked-pr").touch()
+        (tmp_path / "resting-on-retry").touch()
+        advance_main(run, tmp_path / "other", "first.md")
+
+    landing = land(tmp_path, 1, "second.md", prepare=prepare)
+    assert landing.run.returncode == 1 and "would split it from its stacked PRs 307" in landing.run.stderr, landing.run.stderr
+    assert landing.remote_head and landing.remote_head != landing.validated_head
+    assert f"The last fetched head of feature was {landing.remote_head}" in landing.run.stderr
+    assert "nothing pushed" not in landing.run.stderr
