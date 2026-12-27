@@ -3,7 +3,7 @@
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
 //! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
-use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
+use crate::process::{Failure, KEEP_COMMITS, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
 use rustix::fs::{FlockOperation, fcntl_lock};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -219,7 +219,7 @@ fn separate_copies(target: &str) -> Outcome {
 }
 
 fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
-    quiet(&["jj", "git", "fetch", "--remote", "github"])?;
+    quiet(&[&["jj", "git", "fetch", "--remote", "github"][..], &KEEP_COMMITS].concat())?;
     let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
     let files: Vec<Named> = paths
         .iter()

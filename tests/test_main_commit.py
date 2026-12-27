@@ -751,6 +751,34 @@ def http_remote(root: Path, silent: str, reply_withheld: threading.Event) -> Ite
         server.server_close()
 
 
+def test_a_late_fetch_keeps_the_commits_another_session_pushed(workspace: tuple[Path, dict[str, str]]) -> None:
+    """Regression: a fetch that read GitHub from before a push abandoned the pushed commit and moved the work above it."""
+    repo, env = workspace
+    other = repo.parent / "other"
+
+    def jj(folder: Path, *words: str) -> str:
+        done = run(["jj", *words], folder, env)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    jj(repo, "workspace", "add", str(other), "-r", "main")
+    (other / "code.txt").write_text("old\n")
+    jj(other, "describe", "-m", "feature")
+    jj(other, "bookmark", "create", "feature", "-r", "@")
+    jj(other, "git", "push", "--remote", "github", "-b", "feature")
+    remote = ["git", "--git-dir", str(repo.parent / "remote.git")]
+    before_push = run([*remote, "rev-parse", "feature"], repo, env).stdout.strip()
+    (other / "code.txt").write_text("new\n")
+    jj(other, "git", "push", "--remote", "github", "-b", "feature")
+    jj(other, "new", "-m", "work on top")
+    work = jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"')
+    assert run([*remote, "update-ref", "refs/heads/feature", before_push], repo, env).returncode == 0
+    (repo / "added.md").write_text("edit\n")
+    done = run([str(SCRIPT), "edit", "added.md"], repo, env)
+    assert done.returncode == 0, done.stderr
+    assert jj(other, "log", "--no-graph", "-r", "@ | @-", "-T", 'commit_id ++ "\\n"') == work
+
+
 @pytest.mark.parametrize(("silent", "lands"), [
     ("/git-receive-pack", True),
     ("/git-upload-pack", False),
