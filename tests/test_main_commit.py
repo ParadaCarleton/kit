@@ -849,36 +849,48 @@ esac
 exec "$TOOL" "$@"
 """
 
+REJECTED_MAIN_REF = "Failed to update refs: refs/jj/remote-bookmarks/github/main"
+
+
+class FetchCase(NamedTuple):
+    diagnostic: str
+    failures: int
+    tries: int
+    lands: bool
+    failure_status: int = 1
+
 
 @pytest.mark.parametrize(
-    ("diagnostic", "status", "failures", "tries", "lands"),
+    "scenario",
     [
-        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 1, 2, 3, True),
-        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 1, 99, 5, False),
-        ("\x1b[1m\x1b[38;5;1mError: \x1b[39mFailed to update refs: refs/jj/remote-bookmarks/github/main\x1b[0m", 1, 1, 2, True),
-        ("Error: Could not connect to the remote", 1, 1, 1, False),
-        ("remote: Failed to update refs: see service status\nError: Could not connect to the remote", 1, 1, 1, False),
-        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 7, 1, 1, False),
+        pytest.param(FetchCase(diagnostic=f"Error: {REJECTED_MAIN_REF}", failures=2, tries=3, lands=True), id="recovers"),
+        pytest.param(FetchCase(diagnostic=f"Error: {REJECTED_MAIN_REF}", failures=99, tries=5, lands=False), id="exhausted"),
+        pytest.param(FetchCase(diagnostic=f"\x1b[1m\x1b[38;5;1mError: \x1b[39m{REJECTED_MAIN_REF}\x1b[0m",
+                               failures=1, tries=2, lands=True), id="colored"),
+        pytest.param(FetchCase(diagnostic="Error: Could not connect to the remote", failures=1, tries=1, lands=False), id="connection"),
+        pytest.param(FetchCase(diagnostic="remote: Failed to update refs: see service status\nError: Could not connect to the remote",
+                               failures=1, tries=1, lands=False), id="remote-message"),
+        pytest.param(FetchCase(diagnostic=f"Error: {REJECTED_MAIN_REF}", failures=1, tries=1, lands=False, failure_status=7), id="other-status"),
     ],
 )
-def test_a_fetch_that_lost_a_race_for_a_ref_is_tried_again(
-    workspace: Workspace, tmp_path: Path, diagnostic: str, status: int, failures: int, tries: int, lands: bool
-) -> None:
-    """Regression: a fetch failed while another workspace fetched, and the tool stopped halfway."""
-    repo, env = workspace
+def test_fetch_retries_only_ref_rejections(workspace: Workspace, tmp_path: Path, scenario: FetchCase) -> None:
+    repo = workspace.repo
+    env = workspace.env
     (repo / "board.md").write_text("mine\n")
     log = tmp_path / "fetches"
-    fetch = FETCH_FAILURES.format(log=shlex.quote(str(log)), failures=failures, diagnostic=shlex.quote(diagnostic), status=status)
+    fetch = FETCH_FAILURES.format(log=shlex.quote(str(log)), failures=scenario.failures,
+                                  diagnostic=shlex.quote(scenario.diagnostic), status=scenario.failure_status)
     wrapped = wrap("jj", fetch, tmp_path / "jj-wrapper", env)
     done = run([str(SCRIPT), "board", "board.md"], repo, wrapped)
-    assert len(log.read_text().splitlines()) == tries
-    assert done.returncode == (0 if lands else status), done.stderr
-    assert ("board.md" in main_files(repo, env)) == lands
-    assert done.stderr.count(diagnostic) == min(failures, tries)
+    assert len(log.read_text().splitlines()) == scenario.tries
+    assert done.returncode == (0 if scenario.lands else scenario.failure_status), done.stderr
+    assert ("board.md" in main_files(repo, env)) == scenario.lands
+    assert done.stderr.count(scenario.diagnostic) == min(scenario.failures, scenario.tries)
 
 
 def test_fetch_passes_on_a_prompt_before_it_exits(workspace: Workspace, tmp_path: Path) -> None:
-    repo, env = workspace
+    repo = workspace.repo
+    env = workspace.env
     (repo / "board.md").write_text("mine\n")
     diagnostics = tmp_path / "stderr"
     wait_for_prompt = f"""if [ "$1 $2" = "git fetch" ]; then
