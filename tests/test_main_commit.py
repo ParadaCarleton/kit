@@ -842,8 +842,8 @@ FETCH_FAILURES = """case "$1 $2" in
 "git fetch")
     echo try >> {log}
     if [ "$(wc -l < {log})" -le {failures} ]; then
-        echo "Error: {message}" >&2
-        exit 1
+        printf '%s\\n' {diagnostic} >&2
+        exit {status}
     fi ;;
 esac
 exec "$TOOL" "$@"
@@ -851,26 +851,30 @@ exec "$TOOL" "$@"
 
 
 @pytest.mark.parametrize(
-    ("message", "failures", "tries", "lands"),
+    ("diagnostic", "status", "failures", "tries", "lands"),
     [
-        ("Failed to update refs: refs/jj/remote-bookmarks/github/main", 2, 3, True),
-        ("Failed to update refs: refs/jj/remote-bookmarks/github/main", 99, 5, False),
-        ("Could not connect to the remote", 1, 1, False),
+        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 1, 2, 3, True),
+        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 1, 99, 5, False),
+        ("\x1b[1m\x1b[38;5;1mError: \x1b[39mFailed to update refs: refs/jj/remote-bookmarks/github/main\x1b[0m", 1, 1, 2, True),
+        ("Error: Could not connect to the remote", 1, 1, 1, False),
+        ("remote: Failed to update refs: see service status\nError: Could not connect to the remote", 1, 1, 1, False),
+        ("Error: Failed to update refs: refs/jj/remote-bookmarks/github/main", 7, 1, 1, False),
     ],
 )
 def test_a_fetch_that_lost_a_race_for_a_ref_is_tried_again(
-    workspace: Workspace, tmp_path: Path, message: str, failures: int, tries: int, lands: bool
+    workspace: Workspace, tmp_path: Path, diagnostic: str, status: int, failures: int, tries: int, lands: bool
 ) -> None:
     """Regression: a fetch failed while another workspace fetched, and the tool stopped halfway."""
     repo, env = workspace
     (repo / "board.md").write_text("mine\n")
     log = tmp_path / "fetches"
-    wrapped = wrap("jj", FETCH_FAILURES.format(log=shlex.quote(str(log)), failures=failures, message=message), tmp_path / "jj-wrapper", env)
+    fetch = FETCH_FAILURES.format(log=shlex.quote(str(log)), failures=failures, diagnostic=shlex.quote(diagnostic), status=status)
+    wrapped = wrap("jj", fetch, tmp_path / "jj-wrapper", env)
     done = run([str(SCRIPT), "board", "board.md"], repo, wrapped)
     assert len(log.read_text().splitlines()) == tries
-    assert (done.returncode == 0) == lands, done.stderr
+    assert done.returncode == (0 if lands else status), done.stderr
     assert ("board.md" in main_files(repo, env)) == lands
-    assert done.stderr.count(message) == min(failures, tries)
+    assert done.stderr.count(diagnostic) == min(failures, tries)
 
 
 def test_fetch_passes_on_a_prompt_before_it_exits(workspace: Workspace, tmp_path: Path) -> None:

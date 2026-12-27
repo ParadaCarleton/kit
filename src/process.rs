@@ -126,13 +126,13 @@ fn quiet_capture_stderr(command: &mut Command) -> io::Result<Output> {
     Ok(Output { status, stdout: Vec::new(), stderr: stderr? })
 }
 
-/// Run `words`, drop its stdout and pass its stderr on. Run it again after each of `waits` while it fails with `transient` in
-/// its stderr. Such a failure must leave nothing done.
-pub fn quiet_with_retries<S: AsRef<str>>(words: &[S], transient: &str, waits: &[Duration]) -> Outcome {
+/// Run `words`, drop stdout and forward stderr. Retry a failure accepted by `retryable` after the next delay in `waits`.
+/// The caller must permit repeating work from a partially successful attempt.
+pub fn quiet_with_retries<S: AsRef<str>>(words: &[S], retryable: impl Fn(&Output) -> bool, waits: &[Duration]) -> Outcome {
     let mut waits = waits.iter();
     loop {
         let result = quiet_capture_stderr(&mut command(words));
-        if result.as_ref().is_ok_and(|output| !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(transient))
+        if result.as_ref().is_ok_and(|output| !output.status.success() && retryable(output))
             && let Some(wait) = waits.next()
         {
             std::thread::sleep(*wait);
