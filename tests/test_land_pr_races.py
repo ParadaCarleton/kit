@@ -274,8 +274,10 @@ def test_land_pr_preserves_unsnapshotted_edits_in_another_workspace(tmp_path: Pa
     assert (stacked / "edit.md").read_text() == "unsnapshotted\n"
 
 
-@pytest.mark.parametrize(("other_file", "move_fails"), [("other.md", False), ("feature.md", False), ("other.md", True)])
-def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str, move_fails: bool) -> None:
+@pytest.mark.parametrize(("other_file", "move_fails", "edit"), [
+    ("other.md", False, True), ("feature.md", False, True), ("other.md", True, True), ("other.md", False, False),
+])
+def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp_path: Path, other_file: str, move_fails: bool, edit: bool) -> None:
     """Regression: the rebase of a landing moved the commits of 6 other workspaces, two of them into conflicts."""
     def jj(*words: str, folder: str = "stacked") -> str:
         environment = os.environ | {"JJ_CONFIG": str(tmp_path / "jj.toml")}
@@ -292,8 +294,9 @@ def test_land_pr_leaves_the_work_that_another_workspace_has_above_the_branch(tmp
         jj("bookmark", "create", "stacked", "-r", "@-")
         run("jj", "git", "push", "--remote", "github", "-b", "stacked", folder=tmp_path / "stacked")
         (tmp_path / "stacked-pr").touch()
-        (tmp_path / "stacked/edit.md").write_text("edit\n")
-        jj("status")
+        if edit:
+            (tmp_path / "stacked/edit.md").write_text("edit\n")
+            jj("status")
         before["stacked"] = jj("log", "--no-graph", "-r", "feature..@", "-T", 'commit_id ++ "\\n"')
         # Main moves on, so the landing must rebase; a change to the branch's own file conflicts.
         advance_main(run, tmp_path / "other", other_file)
@@ -328,6 +331,8 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
     def prepare(run: RunCommand) -> None:
         work = tmp_path / "work"
         run("jj", "workspace", "add", "--name", workspace, "-r", "feature", str(tmp_path / "beside"), folder=work)
+        if workspace == "resting":
+            (tmp_path / "beside/edit.md").write_text("unsnapshotted edit\n")
         run("jj", "new", "feature", folder=work)
         (work / "stacked.md").write_text("stacked\n")
         run("jj", "commit", "-m", "stacked", folder=work)
@@ -340,6 +345,8 @@ def test_land_pr_keeps_a_stack_on_the_landed_commits(tmp_path: Path, workspace: 
     if workspace == "resting":
         assert landing.run.returncode == 1, landing.run.stdout
         assert "would split it from its stacked PRs 307; nothing pushed" in landing.run.stderr and landing.run.stderr.rstrip().endswith("resting")
+        assert "check for edits" in landing.run.stderr and "forget" not in landing.run.stderr
+        assert (tmp_path / "beside/edit.md").read_text() == "unsnapshotted edit\n"
         assert landing.main_subjects == ["other", "start"] and landing.remote_head == landing.validated_head
     else:
         assert landing.run.returncode == 0, landing.run.stderr

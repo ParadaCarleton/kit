@@ -222,17 +222,18 @@ fn resting_on(branch: &str) -> String {
 struct Held {
     commit: String,
     workspaces: Vec<String>,
-    /// No change, description or bookmark. The files can still have unsnapshotted edits.
+    /// An empty leaf directly on this branch. Its files can still hold unsnapshotted edits.
     resting: bool,
 }
 
 /// List the commits of other workspaces that a rebase would move: the reviewers' and the rest.
 fn work_above(heads: &Heads) -> Outcome<(Vec<Held>, Vec<Held>)> {
-    let template = concat!(
-        r#"json({"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
-        r#" "resting" => empty && description == "" && !local_bookmarks}) ++ "\n""#,
-    );
-    let held: Vec<Held> = log(&work_to_keep(&heads.base, &heads.branch), template)?
+    let resting = serde_json::json!(resting_on(&heads.branch));
+    let template = format!(concat!(
+        r#"json({{"commit" => commit_id, "workspaces" => working_copies.filter(|copy| !copy.current_workspace()).map(|copy| copy.name()),"#,
+        r#" "resting" => self.contained_in({})}}) ++ "\n""#,
+    ), resting);
+    let held: Vec<Held> = log(&work_to_keep(&heads.base, &heads.branch), &template)?
         .lines()
         .map(|line| serde_json::from_str(line).map_err(|error| refuse(format!("could not read commit ownership from jj: {error}"))))
         .collect::<Outcome<_>>()?;
@@ -294,7 +295,7 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
         let stacked = stacked_prs(bookmark)?;
         if !stacked.is_empty() {
             return Err(refuse(format!(
-                "empty workspaces stand on {bookmark} and would split it from its stacked PRs {}; nothing pushed. Run `jj new main` in each, or forget it: {}",
+                "workspaces recorded as empty stand on {bookmark} and would split it from its stacked PRs {}; nothing pushed. Ask their owners to check for edits and move them before retrying: {}",
                 stacked.join(", "), workspaces.join(", ")
             )));
         }
