@@ -142,6 +142,16 @@ def test_a_kept_workspace_says_how_many_files_it_holds(repository: Repository) -
     assert re.search(r"kept done: untracked build/(one|two|three) and 2 more\n", repository.run("--prune").stderr)
 
 
+def test_a_prune_needs_no_new_jj_in_the_worktrees(repository: Repository) -> None:
+    """Regression: a tool manager gave each worktree the older jj that its files pinned, which has no `current_workspace`, and every prune failed."""
+    repository.workspace("done", work="work")
+    repository.pull_requests({"done": "CLOSED"})
+    real = shutil.which("jj")
+    (repository.tools / "jj").write_text(f'#!/bin/sh\ncase "$PWD" in */.worktrees/*) case "$*" in *current_workspace*) echo "no such method" >&2; exit 1;; esac;; esac\nexec {real} "$@"\n')
+    (repository.tools / "jj").chmod(0o755)
+    assert repository.statuses("--prune") == {"done": "closed, pruned"}
+
+
 def test_a_prune_preserves_a_different_repository_at_the_conventional_path(repository: Repository) -> None:
     r = repository
     registered = r.root.parent / "other-location"
@@ -325,7 +335,7 @@ def test_cannot_open_one_moved_folder_but_still_lists_all_workspaces(repository:
     wrapper = r.tools / "jj"
     wrapper.write_text(
         '#!/bin/sh\n'
-        'if [ "$PWD" = "$BROKEN_WORKSPACE" ] && [ "$2 $3" = "workspace list" ]; then exit 17; fi\n'
+        'if [ "$2 $3 $4 $5" = "--repository $BROKEN_WORKSPACE workspace list" ]; then exit 17; fi\n'
         'exec "$REAL_JJ" "$@"\n'
     )
     wrapper.chmod(0o755)

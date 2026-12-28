@@ -140,7 +140,7 @@ fn report_missing_folders(root: &Path, workspaces: &[Workspace]) -> Outcome {
             continue;
         };
         if store == main_store {
-            match current_workspace(&folder) {
+            match current_workspace(root, &folder) {
                 Ok(Some(workspace)) => {
                     moved.entry(workspace.name).or_default().push(folder);
                 }
@@ -233,9 +233,11 @@ fn parse_workspace(line: &str) -> Outcome<Workspace> {
 }
 
 /// Read the workspace identity from the folder's own jj metadata.
-fn current_workspace(folder: &Path) -> Outcome<Option<Workspace>> {
+/// Run the jj of the checkout `root`: a tool manager can give each folder the version that its files pin.
+fn current_workspace(root: &Path, folder: &Path) -> Outcome<Option<Workspace>> {
     let template = format!("if(self.current_workspace(), {WORKSPACE_RECORD})");
-    let line = jj(folder, &["workspace", "list", "-T", &template])?;
+    let folder = folder.to_str().ok_or_else(|| refuse(format_args!("{} is not UTF-8", folder.display())))?;
+    let line = jj(root, &["--repository", folder, "workspace", "list", "-T", &template])?;
     if line.is_empty() { Ok(None) } else { parse_workspace(&line).map(Some) }
 }
 
@@ -631,7 +633,7 @@ impl Pruner<'_> {
         if directory.canonicalize()? != directory || !directory.join(".jj/repo").is_file() || store(directory)? != self.root.join(".jj/repo").canonicalize()? {
             return Ok(false);
         }
-        Ok(current_workspace(directory)?.is_some_and(|workspace| workspace.name == name && workspace.root.as_deref() == Some(directory)))
+        Ok(current_workspace(self.root, directory)?.is_some_and(|workspace| workspace.name == name && workspace.root.as_deref() == Some(directory)))
     }
 
     /// Recheck a landed or closed workspace before pruning.
