@@ -50,7 +50,7 @@ fn command_name<S: AsRef<str>>(words: &[S]) -> String {
     let mut words = words.iter().map(AsRef::as_ref).peekable();
     let mut name = vec![words.next().unwrap_or_default()];
     while let Some(option) = words.next_if(|word| word.starts_with("--")) {
-        if option == "--at-op" {
+        if matches!(option, "--at-op" | "--repository") {
             words.next();
         }
     }
@@ -188,6 +188,7 @@ mod tests {
 
     #[test]
     fn command_names_omit_option_values_and_other_payloads() {
+        assert_eq!(command_name(&["jj", "--ignore-working-copy", "--repository", "/private/path", "workspace", "list"]), "jj workspace list");
         assert_eq!(command_name(&["jj", "--at-op", "operation-id", "--quiet", "git", "push", "--remote", "github"]), "jj git push");
         assert_eq!(command_name(&["git", "--git-dir=/private/path", "push", "lowercase-remote"]), "git push");
         assert_eq!(command_name(&["gh", "pr", "view", "12"]), "gh pr view");
