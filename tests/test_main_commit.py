@@ -90,13 +90,30 @@ def test_git_records_the_pushed_commit_as_the_remotes_main(workspace: tuple[Path
 @pytest.mark.parametrize(("arguments", "code", "message"), [
     (["only a message"], 64, "usage"),
     (["code", "script.py"], 1, "must land through a PR"),
-    (["unchanged", "base.md"], 1, "base.md has no change"),
+    (["unchanged", "base.md"], 1, "no named file has a change"),
 ])
 def test_it_refuses_and_pushes_nothing(workspace: tuple[Path, dict[str, str]], arguments: list[str], code: int, message: str) -> None:
     repo, env = workspace
     (repo / "script.py").write_text("print()\n")
     done = run([str(SCRIPT), *arguments], repo, env)
     assert (done.returncode, message in done.stderr) == (code, True), done.stderr
+    assert main_files(repo, env) == {"base.md"}
+
+
+def test_it_commits_the_changed_files_when_another_commit_took_one_edit(workspace: tuple[Path, dict[str, str]]) -> None:
+    """Regression: another session's commit carried the board edit, and the handoff edit then stayed uncommitted."""
+    repo, env = workspace
+    (repo / "handoff.md").write_text("mine\n")
+    done = run([str(SCRIPT), "board and handoff", "base.md", "handoff.md"], repo, env)
+    assert done.returncode == 0 and "base.md has no change; skipped" in done.stderr, done.stderr
+    assert main_files(repo, env) == {"base.md", "handoff.md"}
+
+
+def test_it_refuses_a_misspelled_path_beside_a_changed_file(workspace: tuple[Path, dict[str, str]]) -> None:
+    repo, env = workspace
+    (repo / "handoff.md").write_text("mine\n")
+    done = run([str(SCRIPT), "board and handoff", "handoff.md", "baze.md"], repo, env)
+    assert done.returncode == 1 and "baze.md has no change and is not a tracked file" in done.stderr, done.stderr
     assert main_files(repo, env) == {"base.md"}
 
 

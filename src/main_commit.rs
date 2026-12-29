@@ -1,7 +1,7 @@
 //! Commit the named Markdown files of this workspace (board, plan, memory) straight onto main and push them.
 //!
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
-//! any path but `.md`, and a named path with no change. It rebases onto main first: `land-pr` in another workspace may
+//! any path but `.md`, and a run without a change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
 use crate::checkout::{fetch_preserving_commits, jj_preserving_commits};
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
@@ -107,18 +107,28 @@ fn recover_edits(files: &[Named], progress: &mut Progress) -> Outcome {
     })
 }
 
-/// Refuse a file that is empty on disk, or a named path without a change.
-fn check_edits(files: &[Named]) -> Outcome {
+/// Return the named files that have a change. Refuse a file that is empty on disk, an unknown path, or a run without a change.
+///
+/// Sessions share a checkout, so another session's commit may already hold the edit to one of the files: skip that file.
+fn changed_files(files: Vec<Named>) -> Outcome<Vec<Named>> {
+    let mut changed = Vec::new();
     for file in files {
         let empty = Path::new(file.path).symlink_metadata().is_ok_and(|data| data.is_file() && data.len() == 0);
         if empty {
             return Err(fail(1, format!("main-commit: {} is empty; delete it or restore it; nothing pushed", file.path)));
         }
-        if read(&["jj", "diff", "--name-only", "-r", "@", "--", &file.fileset])?.is_empty() {
-            return Err(fail(1, format!("main-commit: {} has no change; nothing pushed", file.path)));
+        if !read(&["jj", "diff", "--name-only", "-r", "@", "--", &file.fileset])?.is_empty() {
+            changed.push(file);
+        } else if read(&["jj", "file", "list", "-r", "@", "--", &file.fileset])?.is_empty() {
+            return Err(fail(1, format!("main-commit: {} has no change and is not a tracked file; nothing pushed", file.path)));
+        } else {
+            eprintln!("main-commit: {} has no change; skipped", file.path);
         }
     }
-    Ok(())
+    if changed.is_empty() {
+        return Err(fail(1, "main-commit: no named file has a change; nothing pushed"));
+    }
+    Ok(changed)
 }
 
 /// Commit the files and return the commit's id, read at the commit's own operation: other workspaces run jj at any time,
@@ -233,7 +243,7 @@ fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
         let conflicted = read(&["jj", "resolve", "--list"])?.replace('\n', " ");
         return Err(fail(1, format!("main-commit: rebasing onto main left a conflict in {conflicted}; resolve it, then rerun; nothing pushed")));
     }
-    check_edits(&files)?;
+    let files = changed_files(files)?;
     let target = commit_files(message, &files, progress)?;
     progress.unpushed = Some(target.clone());
     check_commit(&target, &base, &files)?;
