@@ -109,7 +109,8 @@ fn recover_edits(files: &[Named], progress: &mut Progress) -> Outcome {
 
 /// Return the named files that have a change. Refuse a file that is empty on disk, an unknown path, or a run without a change.
 ///
-/// Sessions share a checkout, so another session's commit may already hold the edit to one of the files: skip that file.
+/// Sessions share a checkout, so another session's commit may already hold the edit or deletion of a file: skip that file.
+/// A path that no commit below ever held is a misspelled one.
 fn changed_files(files: Vec<Named>) -> Outcome<Vec<Named>> {
     let mut changed = Vec::new();
     for file in files {
@@ -119,11 +120,13 @@ fn changed_files(files: Vec<Named>) -> Outcome<Vec<Named>> {
         }
         if !read(&["jj", "diff", "--name-only", "-r", "@", "--", &file.fileset])?.is_empty() {
             changed.push(file);
-        } else if read(&["jj", "file", "list", "-r", "@", "--", &file.fileset])?.is_empty() {
-            return Err(fail(1, format!("main-commit: {} has no change and is not a tracked file; nothing pushed", file.path)));
-        } else {
-            eprintln!("main-commit: {} has no change; skipped", file.path);
+            continue;
         }
+        let holders = format!("latest(::@ & files({}))", file.fileset);
+        if read(&["jj", "--ignore-working-copy", "log", "--no-graph", "-r", &holders, "-T", "commit_id"])?.is_empty() {
+            return Err(fail(1, format!("main-commit: {} has no change, and no commit holds it; nothing pushed", file.path)));
+        }
+        eprintln!("main-commit: {} has no change; skipped", file.path);
     }
     if changed.is_empty() {
         return Err(fail(1, "main-commit: no named file has a change; nothing pushed"));

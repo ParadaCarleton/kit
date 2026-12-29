@@ -109,11 +109,21 @@ def test_it_commits_the_changed_files_when_another_commit_took_one_edit(workspac
     assert main_files(repo, env) == {"base.md", "handoff.md"}
 
 
+def test_it_commits_the_changed_files_when_another_commit_took_one_deletion(workspace: tuple[Path, dict[str, str]]) -> None:
+    repo, env = workspace
+    (repo / "base.md").unlink()
+    assert run([str(SCRIPT), "delete", "base.md"], repo, env).returncode == 0
+    (repo / "handoff.md").write_text("mine\n")
+    done = run([str(SCRIPT), "deletion and handoff", "base.md", "handoff.md"], repo, env)
+    assert done.returncode == 0 and "base.md has no change; skipped" in done.stderr, done.stderr
+    assert main_files(repo, env) == {"handoff.md"}
+
+
 def test_it_refuses_a_misspelled_path_beside_a_changed_file(workspace: tuple[Path, dict[str, str]]) -> None:
     repo, env = workspace
     (repo / "handoff.md").write_text("mine\n")
     done = run([str(SCRIPT), "board and handoff", "handoff.md", "baze.md"], repo, env)
-    assert done.returncode == 1 and "baze.md has no change and is not a tracked file" in done.stderr, done.stderr
+    assert done.returncode == 1 and "baze.md has no change, and no commit holds it" in done.stderr, done.stderr
     assert main_files(repo, env) == {"base.md"}
 
 
