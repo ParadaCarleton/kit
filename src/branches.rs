@@ -12,7 +12,7 @@ use crate::process::{Failure, Outcome, fail, read_in};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -31,6 +31,7 @@ Status, from the workspace's latest non-empty commit:
   closed      that PR closed unmerged
   REJECTED, MEASUREMENT, ABANDONED, KEEP
               the label that starts the newest labelled commit's description; labels never prune
+  edited      landed or closed, with an uncommitted edit on top
   active      unlabelled and unlanded
   empty       no commit of its own
   removed     no workspace
@@ -38,7 +39,9 @@ Status, from the workspace's latest non-empty commit:
 
 A pruned workspace may hold caches, links and byte copies of the main checkout's files. A kept one prints its reason.
 Its nested workspaces go with it when they are finished: clean, without a KEEP label, an open PR, a process inside or a commit
-of the last two days. Their commits stay in the repository.";
+of the last two days. Their commits stay in the repository.
+
+`--kept-file` writes a JSON file for reminders: each landed or closed workspace that holds unsaved work, with its owner.";
 
 /// Tool cache folders, at any depth.
 const CACHES: [&str; 5] = [".venv", ".pytest_cache", ".ruff_cache", ".hypothesis", "__pycache__"];
@@ -440,6 +443,17 @@ impl History {
     /// The status of the workspace `name` created on the commit `base`, a key of `base_ancestors`.
     fn status(&self, name: &str, base: &str) -> Status {
         let Some(&head) = self.heads.get(name) else { return Status { state: State::Removed, commit: String::new() } };
+        let status = self.status_at(name, base, head);
+        let edit = &self.commits[head];
+        let uncommitted = status.state == State::Active && status.commit == edit.id && edit.description.is_empty();
+        match edit.parents.first() {
+            Some(below) if uncommitted && self.status_at(name, base, *below).state.prunable() => Status { state: State::Edited, ..status },
+            _ => status,
+        }
+    }
+
+    /// The status that the line of commits up to `head` gives the workspace `name`.
+    fn status_at(&self, name: &str, base: &str, head: Place) -> Status {
         let at = |state: State, place: Place| Status { state, commit: self.commits[place].id.clone() };
         let before_base = &self.base_ancestors[base];
         let excluded: Places = self.on_main.iter().zip(before_base).map(|(main, before)| main | before).collect();
@@ -505,6 +519,8 @@ enum State {
     Landed,
     Closed,
     Labelled(String),
+    /// Landed or closed, with an uncommitted edit on top.
+    Edited,
     Active,
     Empty,
     Removed,
@@ -518,7 +534,7 @@ impl State {
 
     /// Work in flight. A label or a landing takes a row off the `--open` list.
     fn open(&self) -> bool {
-        matches!(self, State::Active | State::Empty)
+        matches!(self, State::Edited | State::Active | State::Empty)
     }
 }
 
@@ -528,6 +544,7 @@ impl fmt::Display for State {
             State::Landed => "landed",
             State::Closed => "closed",
             State::Labelled(label) => label,
+            State::Edited => "edited",
             State::Active => "active",
             State::Empty => "empty",
             State::Removed => "removed",
@@ -608,16 +625,65 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     Ok(original.is_file() && copy.is_file() && !original.canonicalize()?.starts_with(root.join(".worktrees").canonicalize()?) && same_bytes(&copy, &original)?)
 }
 
+/// Why a workspace keeps its folder.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Kept {
+    /// Files or edits that no commit holds. Their owner may have forgotten them.
+    Unsaved(String),
+    InUse(String),
+}
+
+impl Kept {
+    fn within(self, name: &str) -> Kept {
+        match self {
+            Kept::Unsaved(reason) => Kept::Unsaved(format!("nested {name}: {reason}")),
+            Kept::InUse(reason) => Kept::InUse(format!("nested {name}: {reason}")),
+        }
+    }
+}
+
+impl fmt::Display for Kept {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Kept::Unsaved(reason) | Kept::InUse(reason)) = self;
+        out.write_str(reason)
+    }
+}
+
+/// One workspace in the file of `--kept-file`.
+#[derive(Serialize)]
+struct Reminder {
+    name: String,
+    owner: String,
+    folder: PathBuf,
+    reason: String,
+}
+
+impl Reminder {
+    fn new(row: &Row, folder: PathBuf, reason: String) -> Reminder {
+        Reminder { name: row.name.clone(), owner: row.owner.clone(), folder, reason }
+    }
+}
+
+/// Replace `path` in one step: its reader can open it at any moment.
+fn write_reminders(path: &Path, mut reminders: Vec<Reminder>) -> Outcome {
+    reminders.sort_by(|left, right| left.name.cmp(&right.name));
+    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    serde_json::to_writer(&mut file, &reminders).map_err(|error| refuse(format_args!("{}: {error}", path.display())))?;
+    file.persist(path).map_err(|error| refuse(format_args!("{}: {error}", path.display())))?;
+    Ok(())
+}
+
 /// Check the classified commit and preserve any new edits or untracked files, other than those of the workspaces in `nested`.
-fn keep_reason(workspace: &Path, root: &Path, expected: &str, nested: &HashSet<&Path>) -> Outcome<Option<String>> {
+fn keep_reason(workspace: &Path, root: &Path, expected: &str, nested: &HashSet<&Path>) -> Outcome<Option<Kept>> {
     let working_copy = ["log", "--no-graph", "-r", "@", "-T", "commit_id"];
     let before = jj(workspace, &working_copy)?;
     if before != expected {
-        return Ok(Some("the working-copy commit changed after classification".to_owned()));
+        return Ok(Some(Kept::InUse("the working-copy commit changed after classification".to_owned())));
     }
     read_in(workspace, &["jj", "status"])?; // takes the workspace's files into its working-copy commit
     if String::from_utf8_lossy(&read_in(workspace, &[&["jj"], &working_copy[..]].concat())?).trim() != before {
-        return Ok(Some("an uncommitted edit".to_owned())); // even one that moved `main` along with it
+        return Ok(Some(Kept::Unsaved("an uncommitted edit".to_owned()))); // even one that moved `main` along with it
     }
     // the status already found every commit landed, @ included
     let listing = read_in(workspace, &["jj", "--ignore-working-copy", "file", "list", "-r", expected, "-T", r#"path ++ "\0""#])?;
@@ -632,10 +698,10 @@ fn keep_reason(workspace: &Path, root: &Path, expected: &str, nested: &HashSet<&
     }
     kept.sort();
     if jj(workspace, &working_copy)? != expected {
-        return Ok(Some("the working-copy commit changed during the file check".to_owned()));
+        return Ok(Some(Kept::InUse("the working-copy commit changed during the file check".to_owned())));
     }
     let more = if kept.len() > 1 { format!(" and {} more", kept.len() - 1) } else { String::new() };
-    Ok(kept.first().map(|path| format!("untracked {}{more}", path.display())))
+    Ok(kept.first().map(|path| Kept::Unsaved(format!("untracked {}{more}", path.display()))))
 }
 
 /// A commit of a nested workspace that main and the outer workspace lack, or its working copy.
@@ -645,6 +711,7 @@ struct OwnCommit {
     /// Committer time in Unix seconds.
     time: String,
     description: String,
+    empty: bool,
 }
 
 /// Whether a process of this user has its working directory in `folder`.
@@ -660,6 +727,7 @@ struct Pruner<'a> {
     pull_requests: &'a HashMap<String, PullRequest>,
     /// Held from a workspace's last check until jj forgot it.
     forget: Mutex<()>,
+    reminders: Mutex<Vec<Reminder>>,
     /// A failure in one thread stops the prunes of the others.
     failed: AtomicBool,
 }
@@ -677,33 +745,36 @@ impl Pruner<'_> {
     }
 
     /// Why the nested workspace in `directory` still needs its folder. The outer workspace stands on the commit `outer`.
-    fn nested_use(&self, workspace: &Workspace, directory: &Path, outer: &str, others: &HashSet<&Path>) -> Outcome<Option<String>> {
+    fn nested_use(&self, workspace: &Workspace, directory: &Path, outer: &str, others: &HashSet<&Path>) -> Outcome<Option<Kept>> {
         if !self.owns_directory(&workspace.name, directory)? {
-            return Ok(Some("its folder does not match the registered workspace".to_owned()));
+            return Ok(Some(Kept::Unsaved("its folder does not match the registered workspace".to_owned())));
         }
         if occupied(directory)? {
-            return Ok(Some("a process runs in it".to_owned()));
+            return Ok(Some(Kept::InUse("a process runs in it".to_owned())));
         }
         let own = format!("{0} | (::{0} ~ ::{1} ~ ::{outer})", workspace.head, trunk(self.root)?);
-        let listing = jj(self.root, &["log", "--no-graph", "-r", &own, "-T", r#"json({"id" => commit_id, "time" => committer.timestamp().format("%s"), "description" => description}) ++ "\n""#])?;
+        let listing = jj(self.root, &["log", "--no-graph", "-r", &own, "-T", r#"json({"id" => commit_id, "time" => committer.timestamp().format("%s"), "description" => description, "empty" => empty}) ++ "\n""#])?;
         let commits: Vec<OwnCommit> = listing.lines().map(|line| serde_json::from_str(line).map_err(|error| refuse(format_args!("jj log: {error}")))).collect::<Outcome<_>>()?;
         if commits.iter().any(|commit| self.pull_requests.get(&commit.id).is_some_and(|request| matches!(request.state, PullRequestState::Open))) {
-            return Ok(Some("it holds an open PR".to_owned()));
+            return Ok(Some(Kept::InUse("it holds an open PR".to_owned())));
         }
         if commits.iter().any(|commit| LABEL.find(&commit.description).is_some_and(|label| label.as_str() == "KEEP")) {
-            return Ok(Some("a KEEP label".to_owned()));
+            return Ok(Some(Kept::InUse("a KEEP label".to_owned())));
+        }
+        if commits.iter().any(|commit| commit.description.is_empty() && !commit.empty) {
+            return Ok(Some(Kept::Unsaved("an uncommitted edit".to_owned())));
         }
         for commit in &commits {
             let time = Timestamp::from_second(commit.time.parse().map_err(refuse)?).map_err(refuse)?;
             if Timestamp::now().duration_since(time) < NESTED_REST {
-                return Ok(Some("a commit of the last two days".to_owned()));
+                return Ok(Some(Kept::InUse("a commit of the last two days".to_owned())));
             }
         }
         keep_reason(directory, self.root, &workspace.head, others)
     }
 
     /// Why the workspace in `directory` must stay, or the names of the finished workspaces nested in it.
-    fn check(&self, directory: &Path, expected: &str) -> Outcome<Result<Vec<String>, String>> {
+    fn check(&self, directory: &Path, expected: &str) -> Outcome<Result<Vec<String>, Kept>> {
         let inside = directory.join(".worktrees");
         let nested: Vec<(Workspace, PathBuf)> = workspaces(self.root)?.into_iter()
             .filter_map(|workspace| workspace.root.clone().filter(|path| path.starts_with(&inside) && path.is_dir()).map(|path| (workspace, path))).collect();
@@ -713,9 +784,9 @@ impl Pruner<'_> {
         }
         for (workspace, path) in &nested {
             // a stale or damaged nested workspace keeps its parent and leaves the other prunes alone
-            let reason = self.nested_use(workspace, path, expected, &folders).unwrap_or_else(|error| Some(format!("its check failed: {error}")));
+            let reason = self.nested_use(workspace, path, expected, &folders).unwrap_or_else(|error| Some(Kept::Unsaved(format!("its check failed: {error}"))));
             if let Some(reason) = reason {
-                return Ok(Err(format!("nested {}: {reason}", workspace.name)));
+                return Ok(Err(reason.within(&workspace.name)));
             }
         }
         Ok(Ok(nested.into_iter().map(|(workspace, _)| workspace.name).collect()))
@@ -756,13 +827,16 @@ impl Pruner<'_> {
             checked = if self.owns_directory(&row.name, &workspace)? {
                 self.check(&workspace, expected)?
             } else {
-                Err("the registered workspace changed directories".to_owned())
+                Err(Kept::InUse("the registered workspace changed directories".to_owned()))
             };
         }
         let nested = match checked {
             Ok(nested) => nested,
             Err(reason) => {
                 eprintln!("kept {}: {reason}", row.name);
+                if let Kept::Unsaved(reason) = reason {
+                    self.reminders.lock().expect("no other prune panicked").push(Reminder::new(row, workspace, reason));
+                }
                 return Ok((status, Pruning::Kept));
             }
         };
@@ -805,7 +879,7 @@ fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Ve
 }
 
 /// Print the table, and prune when `prune` says so.
-fn list(open: bool, prune: bool) -> Outcome {
+fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
     let root = main_checkout(&std::env::current_dir()?)?;
     let log = root.join("branches.tsv"); // a checkout without one has only unlogged workspaces
     let mut rows: Vec<Row> = if log.exists() { fs::read_to_string(&log)?.lines().map(Row::parse).collect::<Outcome<_>>()? } else { Vec::new() };
@@ -828,9 +902,15 @@ fn list(open: bool, prune: bool) -> Outcome {
         live.par_iter().map(|number| (*number, (history.status(&rows[*number].name, &rows[*number].base), Pruning::Untouched))).collect();
     if prune {
         let candidates: Vec<usize> = live.iter().copied().filter(|number| statuses[number].0.state.prunable()).collect();
-        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), failed: AtomicBool::new(false) };
+        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), reminders: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
         let results: Vec<Outcome<(usize, (Status, Pruning))>> = candidates.par_iter().map(|number| Ok((*number, pruner.prune(&rows[*number])?))).collect();
         statuses.extend(results.into_iter().collect::<Outcome<Vec<_>>>()?);
+        if let Some(path) = kept_file {
+            let mut reminders = pruner.reminders.into_inner().expect("no prune panicked");
+            let edited = live.iter().filter(|number| statuses[number].0.state == State::Edited).map(|number| &rows[*number]);
+            reminders.extend(edited.map(|row| Reminder::new(row, root.join(".worktrees").join(&row.name), "an uncommitted edit".to_owned())));
+            write_reminders(path, reminders)?;
+        }
     }
     let mut table = vec!["| branch | created | owner | base | status | head | purpose |\n|---|---|---|---|---|---|---|\n".to_owned()];
     let superseded = (Status { state: State::Superseded, commit: String::new() }, Pruning::Untouched);
@@ -847,9 +927,9 @@ fn list(open: bool, prune: bool) -> Outcome {
     }
 }
 
-pub fn main(open: bool, prune: bool) -> Outcome {
+pub fn main(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(THREADS).build().map_err(refuse)?;
-    pool.install(|| list(open, prune))
+    pool.install(|| list(open, prune, kept_file))
 }
 
 #[cfg(test)]

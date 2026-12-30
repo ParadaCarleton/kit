@@ -214,6 +214,32 @@ def test_a_process_in_a_nested_workspace_keeps_its_parent(repository: Repository
     assert "pruned done with nested first\n" in r.run("--prune").stderr
 
 
+def test_the_kept_file_lists_landed_workspaces_with_unsaved_work_and_their_owners(repository: Repository) -> None:
+    r = repository
+    for name in ("clean", "noted", "edited", "outer", "busy", "unlanded"):
+        r.workspace(name, work=f"{name} work")
+    written = time.strftime("%Y-%m-%dT%H:%M:%S")
+    (r.root / "branches.tsv").write_text(f"noted\t{written}\tgardener\t{r.base}\tpurpose\n")
+    r.pull_requests(dict.fromkeys(("clean", "noted", "edited", "outer", "busy"), "CLOSED"))
+    write("build/notes.txt")(r, r.path("noted"))
+    for name in ("edited", "unlanded"):
+        (r.path(name) / "late.txt").write_text("late\n")
+        r.jj("status", at=r.path(name))  # any jj command takes the edit into the working-copy commit
+    nested = nest(r, "outer", "inner")
+    (nested / "late.txt").write_text("late\n")
+    r.jj("status", at=nested)
+    nest(r, "busy", "fresh", when=())
+    kept = r.root.parent / "kept.json"
+    statuses = r.statuses("--prune", "--kept-file", str(kept))
+    assert statuses == {"clean": "closed, pruned", "noted": "closed, kept", "edited": "edited", "outer": "closed, kept", "busy": "closed, kept", "unlanded": "active", "inner": "active", "fresh": "active"}
+    assert json.loads(kept.read_text()) == [
+        {"name": "edited", "owner": "unlogged", "folder": str(r.path("edited")), "reason": "an uncommitted edit"},
+        {"name": "noted", "owner": "gardener", "folder": str(r.path("noted")), "reason": "untracked build/notes.txt"},
+        {"name": "outer", "owner": "unlogged", "folder": str(r.path("outer")), "reason": "nested inner: an uncommitted edit"},
+    ]
+    assert r.run("--kept-file", str(kept)).returncode == 2
+
+
 def test_a_folder_beside_the_nested_workspaces_keeps_their_parent(repository: Repository) -> None:
     r = repository
     r.workspace("done", work="work")
