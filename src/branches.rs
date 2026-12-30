@@ -6,9 +6,10 @@
 //!
 //! `--prune` forgets and deletes clean `landed` and `closed` workspaces.
 //! Preserve uncommitted edits and untracked files outside the disposable set.
+//! The finished workspaces nested in one go with it. One in use keeps it.
 use crate::checkout::{jj, main_checkout, stamp, trunk};
 use crate::process::{Failure, Outcome, fail, read_in};
-use jiff::{ToSpan, civil, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
@@ -24,7 +25,8 @@ use std::sync::{LazyLock, Mutex};
 pub const HELP: &str = "\
 Status, from the workspace's latest non-empty commit:
   landed      main holds a `merge NAME:` commit, or a copy of each own commit (the same change id or
-              description, and the same diff), or GitHub merged a PR with that commit at its head into main
+              description, and the same diff), or GitHub merged a PR with that commit, or a later rebase of it,
+              at its head into main
               (with another landing branch set, `main` means that branch here)
   closed      that PR closed unmerged
   REJECTED, MEASUREMENT, ABANDONED, KEEP
@@ -34,13 +36,18 @@ Status, from the workspace's latest non-empty commit:
   removed     no workspace
   superseded  a later row reuses the name
 
-A pruned workspace may hold caches, links and byte copies of the main checkout's files. A kept one prints its reason.";
+A pruned workspace may hold caches, links and byte copies of the main checkout's files. A kept one prints its reason.
+Its nested workspaces go with it when they are finished: clean, without a KEEP label, an open PR, a process inside or a commit
+of the last two days. Their commits stay in the repository.";
 
 /// Tool cache folders, at any depth.
 const CACHES: [&str; 5] = [".venv", ".pytest_cache", ".ruff_cache", ".hypothesis", "__pycache__"];
 /// Path prefixes of files that tools write and nobody reads again.
 const DISPOSABLE: [&str; 5] = [".jj/", ".git/", ".scratch/gq-agent-notices/", ".claude/summaries/", ".codex/.hooks.json.backup-"];
 static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(REJECTED|MEASUREMENT|ABANDONED|KEEP)\b").expect("a literal pattern"));
+
+/// A nested workspace with a newer commit counts as in use.
+const NESTED_REST: SignedDuration = SignedDuration::from_hours(48);
 
 /// Each thread waits on its own jj process.
 const THREADS: usize = 8;
@@ -418,9 +425,12 @@ impl History {
         !binary && copies.iter().any(|copy| self.diffs[copy] == *wanted)
     }
 
-    /// The state in which GitHub left the PR whose head is the commit at `place`.
+    /// The state in which GitHub left the PR whose head is the commit at `place`, or a later rebase of it that is on main.
+    /// A landing rebases a copy when another workspace stands on the commit. An edit after the landing makes the commit newer.
     fn finished(&self, place: Place) -> Option<State> {
-        self.pull_requests.get(&self.commits[place].id)?.finished(&self.trunk)
+        let commit = &self.commits[place];
+        let rebased = self.main_by_change.get(&commit.change).into_iter().flatten().filter(|copy| self.commits[**copy].time >= commit.time);
+        std::iter::once(&place).chain(rebased).find_map(|head| self.pull_requests.get(&self.commits[*head].id)?.finished(&self.trunk))
     }
 
     fn label(&self, place: Place) -> Option<State> {
@@ -553,16 +563,16 @@ impl fmt::Display for Pruning {
 }
 
 /// Collect untracked files and links below `folder`, including ignored files.
-/// Return an error for an unreadable folder.
-fn untracked(workspace: &Path, folder: &Path, tracked: &HashSet<PathBuf>, found: &mut Vec<PathBuf>) -> io::Result<()> {
+/// Skip the workspaces in `nested`. Return an error for an unreadable folder.
+fn untracked(workspace: &Path, folder: &Path, tracked: &HashSet<PathBuf>, nested: &HashSet<&Path>, found: &mut Vec<PathBuf>) -> io::Result<()> {
     let named = |error: io::Error| io::Error::new(error.kind(), format!("branches: {}: {error}", folder.display()));
     for entry in fs::read_dir(folder).map_err(named)? {
         let entry = entry.map_err(named)?;
         let path = entry.path();
         let relative = path.strip_prefix(workspace).expect("the walk stays in the workspace");
         if entry.file_type()?.is_dir() {
-            if entry.file_name() != ".venv" && relative != Path::new(".jj") && relative != Path::new(".git") {
-                untracked(workspace, &path, tracked, found)?;
+            if entry.file_name() != ".venv" && relative != Path::new(".jj") && relative != Path::new(".git") && !nested.contains(path.as_path()) {
+                untracked(workspace, &path, tracked, nested, found)?;
             }
         } else if !tracked.contains(relative) {
             found.push(relative.to_owned());
@@ -598,8 +608,8 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     Ok(original.is_file() && copy.is_file() && !original.canonicalize()?.starts_with(root.join(".worktrees").canonicalize()?) && same_bytes(&copy, &original)?)
 }
 
-/// Check the classified commit and preserve any new edits or untracked files.
-fn keep_reason(workspace: &Path, root: &Path, expected: &str) -> Outcome<Option<String>> {
+/// Check the classified commit and preserve any new edits or untracked files, other than those of the workspaces in `nested`.
+fn keep_reason(workspace: &Path, root: &Path, expected: &str, nested: &HashSet<&Path>) -> Outcome<Option<String>> {
     let working_copy = ["log", "--no-graph", "-r", "@", "-T", "commit_id"];
     let before = jj(workspace, &working_copy)?;
     if before != expected {
@@ -613,7 +623,7 @@ fn keep_reason(workspace: &Path, root: &Path, expected: &str) -> Outcome<Option<
     let listing = read_in(workspace, &["jj", "--ignore-working-copy", "file", "list", "-r", expected, "-T", r#"path ++ "\0""#])?;
     let tracked = String::from_utf8_lossy(&listing).split_terminator('\0').map(PathBuf::from).collect();
     let mut found = Vec::new();
-    untracked(workspace, workspace, &tracked, &mut found)?;
+    untracked(workspace, workspace, &tracked, nested, &mut found)?;
     let mut kept = Vec::new();
     for path in found {
         if !disposable(&path, workspace, root)? {
@@ -626,6 +636,22 @@ fn keep_reason(workspace: &Path, root: &Path, expected: &str) -> Outcome<Option<
     }
     let more = if kept.len() > 1 { format!(" and {} more", kept.len() - 1) } else { String::new() };
     Ok(kept.first().map(|path| format!("untracked {}{more}", path.display())))
+}
+
+/// A commit of a nested workspace that main and the outer workspace lack, or its working copy.
+#[derive(Deserialize)]
+struct OwnCommit {
+    id: String,
+    /// Committer time in Unix seconds.
+    time: String,
+    description: String,
+}
+
+/// Whether a process of this user has its working directory in `folder`.
+fn occupied(folder: &Path) -> Outcome<bool> {
+    let processes = fs::read_dir("/proc").map_err(|error| refuse(format_args!("/proc: {error}")))?;
+    // a process can end during the read, and those of other users hide their folder
+    Ok(processes.filter_map(|process| fs::read_link(process.ok()?.path().join("cwd")).ok()).any(|cwd| cwd.starts_with(folder)))
 }
 
 /// The threads of one `--prune`.
@@ -648,6 +674,51 @@ impl Pruner<'_> {
             return Ok(false);
         }
         Ok(current_workspace(self.root, directory)?.is_some_and(|workspace| workspace.name == name && workspace.root.as_deref() == Some(directory)))
+    }
+
+    /// Why the nested workspace in `directory` still needs its folder. The outer workspace stands on the commit `outer`.
+    fn nested_use(&self, workspace: &Workspace, directory: &Path, outer: &str, others: &HashSet<&Path>) -> Outcome<Option<String>> {
+        if !self.owns_directory(&workspace.name, directory)? {
+            return Ok(Some("its folder does not match the registered workspace".to_owned()));
+        }
+        if occupied(directory)? {
+            return Ok(Some("a process runs in it".to_owned()));
+        }
+        let own = format!("{0} | (::{0} ~ ::{1} ~ ::{outer})", workspace.head, trunk(self.root)?);
+        let listing = jj(self.root, &["log", "--no-graph", "-r", &own, "-T", r#"json({"id" => commit_id, "time" => committer.timestamp().format("%s"), "description" => description}) ++ "\n""#])?;
+        let commits: Vec<OwnCommit> = listing.lines().map(|line| serde_json::from_str(line).map_err(|error| refuse(format_args!("jj log: {error}")))).collect::<Outcome<_>>()?;
+        if commits.iter().any(|commit| self.pull_requests.get(&commit.id).is_some_and(|request| matches!(request.state, PullRequestState::Open))) {
+            return Ok(Some("it holds an open PR".to_owned()));
+        }
+        if commits.iter().any(|commit| LABEL.find(&commit.description).is_some_and(|label| label.as_str() == "KEEP")) {
+            return Ok(Some("a KEEP label".to_owned()));
+        }
+        for commit in &commits {
+            let time = Timestamp::from_second(commit.time.parse().map_err(refuse)?).map_err(refuse)?;
+            if Timestamp::now().duration_since(time) < NESTED_REST {
+                return Ok(Some("a commit of the last two days".to_owned()));
+            }
+        }
+        keep_reason(directory, self.root, &workspace.head, others)
+    }
+
+    /// Why the workspace in `directory` must stay, or the names of the finished workspaces nested in it.
+    fn check(&self, directory: &Path, expected: &str) -> Outcome<Result<Vec<String>, String>> {
+        let inside = directory.join(".worktrees");
+        let nested: Vec<(Workspace, PathBuf)> = workspaces(self.root)?.into_iter()
+            .filter_map(|workspace| workspace.root.clone().filter(|path| path.starts_with(&inside) && path.is_dir()).map(|path| (workspace, path))).collect();
+        let folders: HashSet<&Path> = nested.iter().map(|(_, path)| path.as_path()).collect();
+        if let Some(reason) = keep_reason(directory, self.root, expected, &folders)? {
+            return Ok(Err(reason));
+        }
+        for (workspace, path) in &nested {
+            // a stale or damaged nested workspace keeps its parent and leaves the other prunes alone
+            let reason = self.nested_use(workspace, path, expected, &folders).unwrap_or_else(|error| Some(format!("its check failed: {error}")));
+            if let Some(reason) = reason {
+                return Ok(Err(format!("nested {}: {reason}", workspace.name)));
+            }
+        }
+        Ok(Ok(nested.into_iter().map(|(workspace, _)| workspace.name).collect()))
     }
 
     /// Recheck a landed or closed workspace before pruning.
@@ -676,26 +747,31 @@ impl Pruner<'_> {
             return Ok((status, Pruning::Kept));
         }
         let expected = &history.commits[history.heads[&row.name]].id;
-        let mut reason = keep_reason(&workspace, self.root, expected)?;
+        let mut checked = self.check(&workspace, expected)?;
         let forgetting = self.forget.lock().expect("no other prune panicked");
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
-        if reason.is_none() {
-            reason = if self.owns_directory(&row.name, &workspace)? {
-                keep_reason(&workspace, self.root, expected)?
+        if checked.is_ok() {
+            checked = if self.owns_directory(&row.name, &workspace)? {
+                self.check(&workspace, expected)?
             } else {
-                Some("the registered workspace changed directories".to_owned())
+                Err("the registered workspace changed directories".to_owned())
             };
         }
-        if let Some(reason) = reason {
-            eprintln!("kept {}: {reason}", row.name);
-            return Ok((status, Pruning::Kept));
-        }
-        jj(self.root, &["workspace", "forget", &row.name])?;
+        let nested = match checked {
+            Ok(nested) => nested,
+            Err(reason) => {
+                eprintln!("kept {}: {reason}", row.name);
+                return Ok((status, Pruning::Kept));
+            }
+        };
+        let names: Vec<&str> = std::iter::once(&row.name).chain(&nested).map(String::as_str).collect();
+        jj(self.root, &[&["workspace", "forget"], &names[..]].concat())?;
         drop(forgetting);
         fs::remove_dir_all(&workspace).map_err(|error| refuse(format_args!("{}: {error}", workspace.display())))?;
-        eprintln!("pruned {}", row.name); // a later failure still shows what was removed
+        let with = if nested.is_empty() { String::new() } else { format!(" with nested {}", nested.join(", ")) };
+        eprintln!("pruned {}{with}", row.name); // a later failure still shows what was removed
         Ok((status, Pruning::Pruned))
     }
 }
