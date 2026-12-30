@@ -6,7 +6,7 @@
 //!
 //! `--prune` forgets and deletes clean `landed` and `closed` workspaces.
 //! Preserve uncommitted edits and untracked files outside the disposable set.
-use crate::checkout::{jj, main_checkout, stamp};
+use crate::checkout::{jj, main_checkout, stamp, trunk};
 use crate::process::{Failure, Outcome, fail, read_in};
 use jiff::{ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
@@ -25,6 +25,7 @@ pub const HELP: &str = "\
 Status, from the workspace's latest non-empty commit:
   landed      main holds a `merge NAME:` commit, or a copy of each own commit (the same change id or
               description, and the same diff), or GitHub merged a PR with that commit at its head into main
+              (with another landing branch set, `main` means that branch here)
   closed      that PR closed unmerged
   REJECTED, MEASUREMENT, ABANDONED, KEEP
               the label that starts the newest labelled commit's description; labels never prune
@@ -184,11 +185,11 @@ struct PullRequest {
 }
 
 impl PullRequest {
-    /// The state in which this PR leaves its branch. A merge into a stacked PR's base has not reached main.
-    fn finished(&self) -> Option<State> {
+    /// The state in which this PR leaves its branch. A merge into a stacked PR's base has not reached `trunk` or main.
+    fn finished(&self, trunk: &str) -> Option<State> {
         match self.state {
             PullRequestState::Closed => Some(State::Closed),
-            PullRequestState::Merged if self.base_ref_name == "main" => Some(State::Landed),
+            PullRequestState::Merged if self.base_ref_name == trunk || self.base_ref_name == "main" => Some(State::Landed),
             _ => None,
         }
     }
@@ -260,6 +261,8 @@ struct Commit {
 
 /// What `status` reads.
 struct History {
+    /// The branch that PRs land on; `main` in the names below.
+    trunk: String,
     commits: Vec<Commit>,
     /// Each workspace's working-copy commit.
     heads: HashMap<String, Place>,
@@ -314,12 +317,15 @@ fn description_key(description: &str) -> Option<String> {
     (!text.is_empty()).then(|| format!("{text}\n"))
 }
 
-const HISTORY: &str = concat!(
-    r#"commit_id ++ "\t" ++ change_id ++ "\t" ++ parents.map(|parent| parent.commit_id()).join(" ") ++ "\t" ++ if(empty, "1", "0")"#,
-    r#" ++ "\t" ++ committer.timestamp().format("%s") ++ "\t" ++ if(self.contained_in("main"), "1", "0") ++ "\t" ++ description ++ "\0""#
-);
+/// The `jj log` template that `parse_history` reads.
+fn history_template(trunk: &str) -> String {
+    [
+        r#"commit_id ++ "\t" ++ change_id ++ "\t" ++ parents.map(|parent| parent.commit_id()).join(" ") ++ "\t" ++ if(empty, "1", "0")"#,
+        r#" ++ "\t" ++ committer.timestamp().format("%s") ++ "\t" ++ if(self.contained_in("main"), "1", "0") ++ "\t" ++ description ++ "\0""#,
+    ].concat().replace(r#""main""#, &serde_json::json!(trunk).to_string())
+}
 
-/// The commits of a `jj log` with the template `HISTORY`, and the place of `main`.
+/// The commits of a `jj log` with the template `history_template`, and the place of `main`.
 fn parse_history(log: &str) -> Option<(Vec<Commit>, Place)> {
     let entries: Vec<Vec<&str>> = log.split_terminator('\0').map(|entry| entry.splitn(7, '\t').collect()).collect();
     let places: HashMap<&str, Place> = entries.iter().enumerate().map(|(place, fields)| (fields[0], place)).collect();
@@ -347,9 +353,10 @@ impl History {
     /// Load candidate diffs for the named workspaces.
     fn load(root: &Path, bases: &BTreeSet<&str>, names: &[&str], pull_requests: HashMap<String, PullRequest>) -> Outcome<History> {
         let workspaces = workspaces(root)?;
+        let trunk = trunk(root)?;
         // the heads listed here, so one that moves meanwhile stays in the log
-        let starts: Vec<&str> = std::iter::once("main").chain(bases.iter().copied()).chain(workspaces.iter().map(|workspace| workspace.head.as_str())).collect();
-        let log = jj(root, &["log", "--no-graph", "-r", &format!("::({})", starts.join(" | ")), "-T", HISTORY])?;
+        let starts: Vec<&str> = std::iter::once(trunk.as_str()).chain(bases.iter().copied()).chain(workspaces.iter().map(|workspace| workspace.head.as_str())).collect();
+        let log = jj(root, &["log", "--no-graph", "-r", &format!("::({})", starts.join(" | ")), "-T", &history_template(&trunk)])?;
         let (commits, main) = parse_history(&log).ok_or_else(|| refuse("jj log printed an unexpected history"))?;
         let nothing = vec![false; commits.len()];
         let on_main = ancestors(&commits, main, &nothing);
@@ -363,6 +370,7 @@ impl History {
             Ok((workspace.name, place))
         }).collect::<Outcome<_>>()?;
         let mut history = History {
+            trunk,
             heads,
             main_by_change: HashMap::new(),
             main_by_description: HashMap::new(),
@@ -412,7 +420,7 @@ impl History {
 
     /// The state in which GitHub left the PR whose head is the commit at `place`.
     fn finished(&self, place: Place) -> Option<State> {
-        self.pull_requests.get(&self.commits[place].id)?.finished()
+        self.pull_requests.get(&self.commits[place].id)?.finished(&self.trunk)
     }
 
     fn label(&self, place: Place) -> Option<State> {
@@ -703,9 +711,13 @@ fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Ve
             pending.push(workspace);
         }
     }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trunk = trunk(root)?;
     let now = stamp();
     pending.into_par_iter().map(|workspace| {
-        let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(fork_point({} | main))", workspace.head), "-T", "commit_id"])?;
+        let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(fork_point({} | {trunk}))", workspace.head), "-T", "commit_id"])?;
         Ok(Row { name: workspace.name, created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })
     }).collect()
 }

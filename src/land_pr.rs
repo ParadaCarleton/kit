@@ -1,8 +1,8 @@
-//! Land one PR on main: check its review and Corset records, rebase, push, confirm MERGED, retarget stacked PRs.
+//! Land one PR on main, or on the branch that `checkout::trunk` names: check its review and Corset records, rebase, push, confirm MERGED, retarget stacked PRs.
 //!
 //! Run it from a workspace of the PR's repository, in a jj workspace. Delete landed workspaces with
 //! `branches --prune`. Every step stops the run on failure, so a failed gate never reaches the bookmark deletion.
-use crate::checkout::{fetch_preserving_commits, is_review, jj_preserving_commits};
+use crate::checkout::{fetch_preserving_commits, is_review, jj_preserving_commits, trunk};
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, show, token};
 use regex::Regex;
@@ -42,10 +42,13 @@ fn field(pr: &str, name: &str, query: &str) -> Outcome<String> {
     read(&["gh", "pr", "view", pr, "--json", name, "-q", query])
 }
 
-/// Require the PR to target main.
-fn check_main_target(pr: &str) -> Outcome {
+/// Require the PR to target the trunk.
+fn check_target(pr: &str, trunk: &str) -> Outcome {
     let base = field(pr, "baseRefName", ".baseRefName")?;
-    if base != "main" {
+    if base == "main" && base != trunk {
+        return Err(refuse(format!("PR {pr} targets main, and PRs land on {trunk} now; run: gh pr edit {pr} --base {trunk}")));
+    }
+    if base != trunk {
         return Err(refuse(format!("PR {pr} targets {base}; land {base} first")));
     }
     Ok(())
@@ -66,10 +69,10 @@ pub fn waives_corset(channel: &str) -> bool {
     }
 }
 
-/// The `julia` channel of main's `warmd.toml`; empty when the file names none.
+/// The `julia` channel of the trunk's `warmd.toml`; empty when the file names none.
 fn julia_channel(base: &str) -> Outcome<String> {
     let text = read(&["jj", "file", "show", "-r", base, "warmd.toml"])?;
-    let settings: toml::Table = text.parse().map_err(|error| refuse(format!("warmd.toml on main: {error}")))?;
+    let settings: toml::Table = text.parse().map_err(|error| refuse(format!("warmd.toml at {base}: {error}")))?;
     match settings.get("julia") {
         None => Ok(String::new()),
         Some(toml::Value::String(channel)) => Ok(channel.clone()),
@@ -143,13 +146,15 @@ impl Rebase {
             }
             recovery = "Local rebase reverted.";
         }
-        refuse(format!("{reason}. {recovery} Stopped before pushing main."))
+        refuse(format!("{reason}. {recovery} Stopped before the landing push."))
     }
 }
 
 /// Main, the PR's local bookmark and its remote branch, all read from one jj operation.
 /// Every later step names these commits, so a bookmark that another session moves cannot change what lands.
 struct Heads {
+    /// The branch that the PR lands on.
+    trunk: String,
     operation: String,
     base: String,
     branch: String,
@@ -158,19 +163,33 @@ struct Heads {
 
 impl Heads {
     /// Read the newest operation. Run it right after a fetch.
-    fn read(pr: &str, remote: &str, bookmark: &str) -> Outcome<Self> {
+    fn read(pr: &str, remote: &str, bookmark: &str, trunk: &str) -> Outcome<Self> {
         let operation = read(&["jj", "--ignore-working-copy", "op", "log", "--no-graph", "-n", "1", "-T", "id"])?;
-        let base = commit_at(&operation, &format!("main & main@{remote}"))?;
+        let base = commit_at(&operation, &format!("{trunk} & {trunk}@{remote}"))?;
         if base.is_empty() {
-            return Err(refuse(format!("local main differs from main on {remote}; reconcile them before landing PR {pr}")));
+            return Err(refuse(format!("local {trunk} differs from {trunk} on {remote}; reconcile them before landing PR {pr}")));
         }
         let branch = commit_at(&operation, bookmark)?;
         let published = commit_at(&operation, &format!("{bookmark}@{remote}"))?;
-        Ok(Self { operation, base, branch, published })
+        Ok(Self { trunk: trunk.to_owned(), operation, base, branch, published })
     }
 }
 
-/// A PR lands only with a review record, and a change to the `src` or `ext` of a nested package on an older Julia only with a Corset record.
+/// Require a review record. The newest `Claude review:` verdict must be PASS. It stands in for a `Review:` comment, which names
+/// a reviewer of another model family, only on a trunk other than main.
+fn check_review(pr: &str, headers: &str, trunk: &str) -> Outcome {
+    let verdict = headers.lines().rev().find_map(|line| line.strip_prefix("Claude review:"));
+    let passed = verdict.map(|text| text.split_whitespace().next() == Some("PASS"));
+    if passed == Some(false) {
+        return Err(refuse(format!("the newest `Claude review:` comment of PR {pr} is not PASS; nothing changed")));
+    }
+    if has_line(headers, r"^Review:[ \t]*\S") || (passed == Some(true) && trunk != "main") {
+        return Ok(());
+    }
+    Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")))
+}
+
+/// Refuse a change to the `src` or `ext` of a nested package on an older Julia without a Corset record.
 fn check_records(pr: &str, headers: &str, revision: &str, base: &str) -> Outcome {
     let paths = read(&[
         "jj", "diff", "--from", &format!("fork_point({base} | {revision})"), "--to", revision,
@@ -185,17 +204,17 @@ fn check_records(pr: &str, headers: &str, revision: &str, base: &str) -> Outcome
 /// The working copy after the landing. One with edits or a `KEEP:` label (main-docs, which `branches --prune` skips) moves
 /// onto main and keeps both. Any other gets an empty child of main, which reads `landed` and prunes; a rebase would rewrite
 /// its children. Leave the working copy on its unlanded stack. Keep unlanded bookmarked commits and parents in place too.
-fn move_working_copy(pr: &str, landed: &str) -> Outcome<bool> {
-    let protected_revisions = "(main..@-) | ((@ & (bookmarks() | remote_bookmarks() | parents(children(@)))) ~ ::main)";
+fn move_working_copy(pr: &str, landed: &str, trunk: &str) -> Outcome<bool> {
+    let protected_revisions = &format!("({trunk}..@-) | ((@ & (bookmarks() | remote_bookmarks() | parents(children(@)))) ~ ::{trunk})");
     let head = log("@", "commit_id")?;
     if !read(&["jj", "log", "-r", protected_revisions, "--limit", "1", "--no-graph", "-T", "change_id"])?.is_empty() {
         println!("land-pr: left the working copy where it is. It holds unlanded work.");
         return Ok(true);
     }
-    let edits = log("@ ~ ::main ~ empty()", "change_id")?;
-    let label = log("@ ~ ::main", "description.first_line()")?;
+    let edits = log(&format!("@ ~ ::{trunk} ~ empty()"), "change_id")?;
+    let label = log(&format!("@ ~ ::{trunk}"), "description.first_line()")?;
     // Test the workspace and its anchors in the operation that would move it.
-    let destination = format!("exactly(main | ({protected_revisions}) | (@ ~ {head} ~ ::main), 1)");
+    let destination = format!("exactly({trunk} | ({protected_revisions}) | (@ ~ {head} ~ ::{trunk}), 1)");
     let moved = if !edits.is_empty() || label.starts_with("KEEP:") {
         quiet(&["jj", "rebase", "-r", "@", "-d", &destination])
     } else {
@@ -300,7 +319,7 @@ fn copy_branch(heads: &Heads) -> Outcome<String> {
 /// land a copy: that work keeps its commits, and its owner moves it. A copy cuts off the PRs stacked on the branch, so refuse
 /// it when only resting workspaces are in the way.
 fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str) -> Outcome<String> {
-    let Heads { operation, base, branch, published } = heads;
+    let Heads { operation, base, branch, published, .. } = heads;
     let on_main = !log(&format!("{branch} & {base}::"), "commit_id")?.is_empty();
     let HeldWork { reviewers, others } = if on_main { HeldWork::default() } else { work_above(heads)? };
     let workspaces: Vec<&str> = others.iter().flat_map(|held| &held.workspaces).map(String::as_str).collect();
@@ -318,7 +337,7 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
     }
     let copy = copy_branch(heads)?;
     move_bookmark(bookmark, branch, &copy)?;
-    let copied = Heads { operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
+    let copied = Heads { trunk: heads.trunk.clone(), operation: operation.clone(), base: base.clone(), branch: copy.clone(), published: published.clone() };
     let pushed = move_resting_workspace(branch, &copy)
         .and_then(|()| rebase_and_push(&copied, git_directory, remote, bookmark, false, &[]));
     match pushed {
@@ -347,7 +366,7 @@ fn push_branch(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str)
 
 /// Rebase the branch onto main with everything above it, check it, push it to the branch and return its new commit.
 fn rebase_and_push(heads: &Heads, git_directory: &str, remote: &str, bookmark: &str, on_main: bool, reviews: &[String]) -> Outcome<String> {
-    let Heads { operation, base, branch: revision, published } = heads;
+    let Heads { operation, base, branch: revision, published, .. } = heads;
     let remote_bookmark = format!("{bookmark}@{remote}");
     let rebase = Rebase::run(revision, base, on_main, reviews)?;
     let candidate = if on_main {
@@ -409,7 +428,9 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     }
     let remote = github_remote("land-pr")?;
     let remote = remote.as_str();
-    check_main_target(pr)?;
+    let trunk = trunk(Path::new("."))?;
+    let trunk = trunk.as_str();
+    check_target(pr, trunk)?;
     match field(pr, "isCrossRepository", ".isCrossRepository")?.as_str() {
         "false" => {}
         "true" => return Err(refuse(format!("PR {pr} comes from a fork; land-pr requires a branch in the base repository"))),
@@ -418,11 +439,9 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     let bookmark = field(pr, "headRefName", ".headRefName")?;
     let bookmark = bookmark.as_str();
     let headers = field(pr, "comments", r#".comments[].body | split("\n")[0]"#)?;
-    if !has_line(&headers, r"^Review:[ \t]*\S") {
-        return Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")));
-    }
+    check_review(pr, &headers, trunk)?;
     fetch(remote)?;
-    let mut heads = Heads::read(pr, remote, bookmark)?;
+    let mut heads = Heads::read(pr, remote, bookmark, trunk)?;
     if let Some(expected) = expected_head
         && [&field(pr, "headRefOid", ".headRefOid")?, &heads.branch, &heads.published].iter().any(|head| *head != expected)
     {
@@ -430,7 +449,7 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     }
     check_records(pr, &headers, &heads.branch, &heads.base)?;
     if field(pr, "mergeable", ".mergeable")? == "CONFLICTING" {
-        return Err(refuse(format!("GitHub reports PR {pr} conflicts with main; nothing changed")));
+        return Err(refuse(format!("GitHub reports PR {pr} conflicts with {trunk}; nothing changed")));
     }
 
     let git_directory = format!("--git-dir={}", read(&["jj", "git", "root"])?);
@@ -438,36 +457,36 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     let mut races = 0;
     let landing = loop {
         let landing = push_branch(&heads, &git_directory, remote, bookmark)?;
-        if push_main(&git_directory, remote, &landing)? {
+        if push_trunk(&git_directory, remote, &landing, trunk)? {
             break landing;
         }
         let rerun = format!("Last published {landing} to the branch of PR {pr}. Check its current head before you rerun land-pr");
-        let previous = std::mem::replace(&mut heads, Heads::read(pr, remote, bookmark)?);
+        let previous = std::mem::replace(&mut heads, Heads::read(pr, remote, bookmark, trunk)?);
         if commit_at(&heads.operation, &format!("{landing} & ::{}", heads.base))? == landing {
             break landing;
         }
         if heads.base == previous.base || races == MAIN_RACES {
-            return Err(refuse(format!("{landing} is missing from main on {remote}. {rerun}")));
+            return Err(refuse(format!("{landing} is missing from {trunk} on {remote}. {rerun}")));
         }
         if heads.branch != landing || heads.published != landing {
-            return Err(refuse(format!("another push reached main first, and {bookmark} moved too. {rerun}")));
+            return Err(refuse(format!("another push reached {trunk} first, and {bookmark} moved too. {rerun}")));
         }
         if commit_at(&heads.operation, &format!("{} & {}::", heads.base, previous.base))? != heads.base {
-            return Err(refuse(format!("main on {remote} was rewritten during the landing. {rerun}")));
+            return Err(refuse(format!("{trunk} on {remote} was rewritten during the landing. {rerun}")));
         }
-        check_main_target(pr)?;
+        check_target(pr, trunk)?;
         check_records(pr, &headers, &heads.branch, &heads.base)?;
         races += 1;
-        println!("land-pr: another push reached main first; rebasing PR {pr} again");
+        println!("land-pr: another push reached {trunk} first; rebasing PR {pr} again");
     };
     let landing = landing.as_str();
     wait_merged(pr)?;
 
-    // GitHub closes a PR whose base branch is deleted, so stacked PRs move to main first.
+    // GitHub closes a PR whose base branch is deleted, so stacked PRs move to the trunk first.
     let mut stacked_heads = Vec::new();
     for stacked in stacked_prs(bookmark)? {
-        quiet(&["gh", "pr", "edit", &stacked, "--base", "main"])?;
-        println!("retargeted PR {stacked} to main");
+        quiet(&["gh", "pr", "edit", &stacked, "--base", trunk])?;
+        println!("retargeted PR {stacked} to {trunk}");
         stacked_heads.push(field(&stacked, "headRefName", ".headRefName")?);
     }
     // The lease deletes only a branch still at the landed commit; the fetch then drops an unmoved local bookmark.
@@ -488,10 +507,10 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     // Publish the rebased stacked heads before any local working-copy cleanup.
     let failed: Vec<&str> =
         stacked_heads.iter().map(String::as_str).filter(|head| show(&["jj", "git", "push", "--remote", remote, "-b", head]).is_err()).collect();
-    let moved = move_working_copy(pr, &landed)?;
+    let moved = move_working_copy(pr, &landed, trunk)?;
     println!("landed PR {pr} at {landed}");
     for head in &kept {
-        println!("land-pr: the PR of {head} still shows the landed commits. Its owner rebases it onto main with `--skip-emptied`");
+        println!("land-pr: the PR of {head} still shows the landed commits. Its owner rebases it onto {trunk} with `--skip-emptied`");
     }
     if !failed.is_empty() {
         return Err(refuse(format!("push failed for stacked heads {}; push them by hand", failed.join(" "))));
@@ -502,15 +521,15 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     if moved { Ok(()) } else { Err(Failure { code: 1, message: None }) }
 }
 
-/// Push `landing` as main with Git and no force: the server refuses to drop a commit that reached main after the rebase.
-/// jj's push replaces it. Return whether main holds `landing` now.
-fn push_main(git_directory: &str, remote: &str, landing: &str) -> Outcome<bool> {
-    let pushed = show(&["git", git_directory, "push", remote, &format!("{landing}:refs/heads/main")]);
-    // The fetch moves the local main bookmark to the pushed commit.
+/// Push `landing` as the trunk with Git and no force: the server refuses to drop a commit that reached the trunk after the rebase.
+/// jj's push replaces it. Return whether the trunk holds `landing` now.
+fn push_trunk(git_directory: &str, remote: &str, landing: &str, trunk: &str) -> Outcome<bool> {
+    let pushed = show(&["git", git_directory, "push", remote, &format!("{landing}:refs/heads/{trunk}")]);
+    // The fetch moves the local trunk bookmark to the pushed commit.
     fetch(remote)
-        .map_err(|_| refuse(format!("could not verify main on {remote} after pushing {landing}. Check main before retrying")))?;
+        .map_err(|_| refuse(format!("could not verify {trunk} on {remote} after pushing {landing}. Check {trunk} before retrying")))?;
     if pushed.is_err() {
-        let published = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{landing} & ::(main@{remote})"), "--no-graph", "-T", "commit_id"])?;
+        let published = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{landing} & ::({trunk}@{remote})"), "--no-graph", "-T", "commit_id"])?;
         return Ok(published == landing);
     }
     Ok(true)
@@ -540,6 +559,18 @@ mod tests {
         }
         for channel in ["", "1", "1.13", "1.13.9", "release", "nightly", "1.14.0-rc1", "1.14.", "1.14~x64", "+2", "fork2"] {
             assert!(!waives_corset(channel), "{channel}");
+        }
+    }
+
+    #[test]
+    fn a_claude_pass_lands_off_main_only_and_a_newer_refusal_blocks() {
+        let lands = |headers: &str, trunk: &str| check_review("306", headers, trunk).is_ok();
+        assert!(lands("Claude review: PASS at abc123", "dev"));
+        assert!(!lands("Claude review: PASS at abc123", "main"));
+        assert!(lands("Review: codex", "main") && lands("Review: codex", "dev"));
+        assert!(lands("Claude review: CHANGES NEEDED\nClaude review: PASS", "dev"));
+        for headers in ["", "Claude review:", "Claude review: PASSABLE", "Claude review: PASS\nClaude review: CHANGES NEEDED", "Review: codex\nClaude review: CHANGES NEEDED"] {
+            assert!(!lands(headers, "dev"), "{headers}");
         }
     }
 

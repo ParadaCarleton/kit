@@ -37,6 +37,18 @@ pub fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {
     Ok(String::from_utf8_lossy(&read_in(directory, &[&["jj", "--ignore-working-copy"], words].concat())?).trim().to_owned())
 }
 
+/// The branch that PRs land on. Set it for a repository with `jj config set --repo 'revset-aliases."trunk()"' NAME@REMOTE`.
+/// Without such a setting jj's own alias is an expression over several names, and the branch is `main`.
+pub fn trunk(directory: &Path) -> Outcome<String> {
+    Ok(trunk_name(&jj(directory, &["config", "get", r#"revset-aliases."trunk()""#])?).to_owned())
+}
+
+/// The branch of the alias `NAME@REMOTE`; `main` for any other expression.
+fn trunk_name(alias: &str) -> &str {
+    static REMOTE_BOOKMARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_./-]+)@[A-Za-z0-9_.-]+$").expect("a literal pattern"));
+    REMOTE_BOOKMARK.captures(alias).and_then(|found| found.get(1)).map_or("main", |name| name.as_str())
+}
+
 /// Recognize the workspace name reserved for reviewers.
 pub fn is_review(workspace: &str) -> bool {
     workspace.starts_with("review-")
@@ -57,4 +69,19 @@ pub fn main_checkout(start: &Path) -> Outcome<PathBuf> {
 /// The local time as `branches.tsv` writes it.
 pub fn stamp() -> String {
     TimeZone::system().to_datetime(Timestamp::now()).strftime("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_trunk_is_the_aliased_remote_bookmark_or_main() {
+        for (alias, name) in [("dev@github", "dev"), ("release/1.x@origin", "release/1.x"), ("main@origin", "main")] {
+            assert_eq!(trunk_name(alias), name);
+        }
+        for expression in ["", "root()", "latest(\n  remote_bookmarks(exact:\"main\", exact:\"origin\") |\n  root()\n)", "dev@github | main@github"] {
+            assert_eq!(trunk_name(expression), "main", "{expression}");
+        }
+    }
 }
