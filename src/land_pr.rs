@@ -175,18 +175,39 @@ impl Heads {
     }
 }
 
-/// Require a review record. The newest `Claude review:` verdict must be PASS. It stands in for a `Review:` comment, which names
-/// a reviewer of another model family, only on a trunk other than main.
-fn check_review(pr: &str, headers: &str, trunk: &str) -> Outcome {
-    let verdict = headers.lines().rev().find_map(|line| line.strip_prefix("Claude review:"));
-    let passed = verdict.map(|text| text.split_whitespace().next() == Some("PASS"));
-    if passed == Some(false) {
-        return Err(refuse(format!("the newest `Claude review:` comment of PR {pr} is not PASS; nothing changed")));
+/// Whether the comment `verdict` is a `Claude review: PASS` that names the commit `head`.
+fn passes(verdict: &str, head: &str) -> bool {
+    let commit = Regex::new(r"\b[0-9a-f]{7,40}\b").expect("a literal pattern");
+    let first = verdict.strip_prefix("Claude review:").and_then(|text| text.split_whitespace().next());
+    first.is_some_and(|word| word.trim_end_matches(|mark: char| mark.is_ascii_punctuation()) == "PASS") && commit.find_iter(verdict).any(|name| head.starts_with(name.as_str()))
+}
+
+/// Require a review record. On main that is a `Review:` comment, which names a reviewer of another model family. On another trunk
+/// a Claude review stands in for it, and the newest one must pass `head`.
+fn check_review(pr: &str, headers: &str, trunk: &str, head: &str) -> Outcome {
+    if trunk != "main" {
+        let verdict = field(pr, "comments", r#"[.comments[].body | select(startswith("Claude review:"))] | last // """#)?;
+        if !verdict.is_empty() {
+            return if passes(&verdict, head) {
+                Ok(())
+            } else {
+                Err(refuse(format!("the newest `Claude review:` comment of PR {pr} does not say PASS for {head}; nothing changed")))
+            };
+        }
     }
-    if has_line(headers, r"^Review:[ \t]*\S") || (passed == Some(true) && trunk != "main") {
-        return Ok(());
+    if !has_line(headers, r"^Review:[ \t]*\S") {
+        return Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")));
     }
-    Err(refuse(format!("PR {pr} has no comment starting `Review:` that names its reviewer; nothing changed")))
+    Ok(())
+}
+
+/// Refuse a branch with commits of main that another trunk lacks: the rebase would land copies of them.
+fn check_holds_no_main(pr: &str, remote: &str, heads: &Heads) -> Outcome {
+    let Heads { trunk, operation, base, branch, .. } = heads;
+    if trunk != "main" && !commit_at(operation, &format!("latest({base}..{branch} & ::present(main@{remote}))"))?.is_empty() {
+        return Err(refuse(format!("PR {pr} holds commits of main that {trunk} lacks; bring {trunk} up to date with main first; nothing changed")));
+    }
+    Ok(())
 }
 
 /// Refuse a change to the `src` or `ext` of a nested package on an older Julia without a Corset record.
@@ -438,8 +459,10 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     }
     let bookmark = field(pr, "headRefName", ".headRefName")?;
     let bookmark = bookmark.as_str();
+    if bookmark == trunk || bookmark == "main" {
+        return Err(refuse(format!("PR {pr} comes from {bookmark}, and a landing rewrites and deletes its branch; push {bookmark} by hand")));
+    }
     let headers = field(pr, "comments", r#".comments[].body | split("\n")[0]"#)?;
-    check_review(pr, &headers, trunk)?;
     fetch(remote)?;
     let mut heads = Heads::read(pr, remote, bookmark, trunk)?;
     if let Some(expected) = expected_head
@@ -447,6 +470,8 @@ pub fn main(pr: &str, expected_head: Option<&str>) -> Outcome {
     {
         return Err(refuse(format!("PR {pr} or its bookmark moved after validation; expected head {expected}; nothing changed")));
     }
+    check_review(pr, &headers, trunk, &heads.branch)?;
+    check_holds_no_main(pr, remote, &heads)?;
     check_records(pr, &headers, &heads.branch, &heads.base)?;
     if field(pr, "mergeable", ".mergeable")? == "CONFLICTING" {
         return Err(refuse(format!("GitHub reports PR {pr} conflicts with {trunk}; nothing changed")));
@@ -563,15 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_pass_lands_off_main_only_and_a_newer_refusal_blocks() {
-        let lands = |headers: &str, trunk: &str| check_review("306", headers, trunk).is_ok();
-        assert!(lands("Claude review: PASS at abc123", "dev"));
-        assert!(!lands("Claude review: PASS at abc123", "main"));
-        assert!(lands("Review: codex", "main") && lands("Review: codex", "dev"));
-        assert!(lands("Claude review: CHANGES NEEDED\nClaude review: PASS", "dev"));
-        for headers in ["", "Claude review:", "Claude review: PASSABLE", "Claude review: PASS\nClaude review: CHANGES NEEDED", "Review: codex\nClaude review: CHANGES NEEDED"] {
-            assert!(!lands(headers, "dev"), "{headers}");
+    fn a_pass_counts_for_the_commit_it_names() {
+        let head = "4be1f00d".repeat(5);
+        for verdict in ["Claude review: PASS at 4be1f00d", "Claude review: PASS (4be1f00)", "Claude review: PASS.\n\nCovers 4be1f00d4be1.", "Claude review: PASS — `4be1f00d`"] {
+            assert!(passes(verdict, &head), "{verdict}");
+        }
+        for verdict in ["", "Claude review: PASS", "Claude review: PASS at 0000000", "Claude review: PASS at 4be1", "Claude review: PASSABLE 4be1f00d", "Claude review: CHANGES NEEDED 4be1f00d", "Claude review: NOT PASS 4be1f00d"] {
+            assert!(!passes(verdict, &head), "{verdict}");
         }
     }
-
 }

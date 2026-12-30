@@ -64,3 +64,28 @@ def test_rebase_onto_main_moves_a_branch_onto_dev(ahead: Repository) -> None:
     for name in ("dev", "main"):
         done = ahead.tool("rebase-onto-main", name)
         assert done.returncode == 1 and "name a branch other than main and dev" in done.stderr
+
+
+def test_a_fresh_workspace_on_a_main_ahead_of_dev_reads_empty(ahead: Repository) -> None:
+    ahead.workspace("landed-on-main", work="work on main")
+    ahead.jj("bookmark", "set", "main", "-r", "landed-on-main@-")
+    ahead.pull_requests({"landed-on-main": "MERGED"})
+    ahead.workspace("fresh", revision="main")
+    assert ahead.statuses("--prune")["fresh"] == "empty"
+    assert ahead.path("fresh").is_dir()
+
+
+def test_work_landed_on_dev_still_reads_landed_after_main_takes_over(ahead: Repository) -> None:
+    test_a_branch_landed_on_dev_reads_landed(ahead)
+    ahead.jj("bookmark", "set", "main", "-r", "dev")
+    ahead.jj("config", "set", "--repo", 'revset-aliases."trunk()"', "main@github")
+    assert ahead.statuses()["done"] == "landed"
+
+
+@pytest.mark.parametrize("alias", ["dev", '"dev"@github', "present(dev@github)"])
+def test_an_unreadable_setting_stops_a_commit(ahead: Repository, alias: str) -> None:
+    ahead.jj("config", "set", "--repo", 'revset-aliases."trunk()"', f"'{alias}'")
+    (ahead.root / "board.md").write_text("a row\n")
+    done = ahead.tool("main-commit", "Board: a row", "board.md")
+    assert done.returncode == 1 and "it must be NAME@REMOTE" in done.stderr
+    assert "board.md" not in ahead.jj("file", "list", "-r", "main@github")

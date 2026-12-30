@@ -37,16 +37,17 @@ pub fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {
     Ok(String::from_utf8_lossy(&read_in(directory, &[&["jj", "--ignore-working-copy"], words].concat())?).trim().to_owned())
 }
 
-/// The branch that PRs land on. Set it for a repository with `jj config set --repo 'revset-aliases."trunk()"' NAME@REMOTE`.
-/// Without such a setting jj's own alias is an expression over several names, and the branch is `main`.
+/// The branch that PRs land on, from the setting `revset-aliases."trunk()"`, or `main` without one. `jj git clone` writes the
+/// setting for the remote's default branch. Change it with `jj config set --repo 'revset-aliases."trunk()"' NAME@REMOTE`.
 pub fn trunk(directory: &Path) -> Outcome<String> {
-    Ok(trunk_name(&jj(directory, &["config", "get", r#"revset-aliases."trunk()""#])?).to_owned())
+    let alias = jj(directory, &["config", "list", "--include-defaults", r#"revset-aliases."trunk()""#, "-T", r#"if(source != "default", value.as_string())"#])?;
+    trunk_name(&alias).map(str::to_owned).ok_or_else(|| fail(1, format!("kit: the jj setting trunk() is {alias:?}; it must be NAME@REMOTE")))
 }
 
-/// The branch of the alias `NAME@REMOTE`; `main` for any other expression.
-fn trunk_name(alias: &str) -> &str {
+/// The branch of the alias `NAME@REMOTE`; `main` without an alias.
+fn trunk_name(alias: &str) -> Option<&str> {
     static REMOTE_BOOKMARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_./-]+)@[A-Za-z0-9_.-]+$").expect("a literal pattern"));
-    REMOTE_BOOKMARK.captures(alias).and_then(|found| found.get(1)).map_or("main", |name| name.as_str())
+    if alias.is_empty() { Some("main") } else { Some(REMOTE_BOOKMARK.captures(alias)?.get(1)?.as_str()) }
 }
 
 /// Recognize the workspace name reserved for reviewers.
@@ -77,11 +78,11 @@ mod tests {
 
     #[test]
     fn the_trunk_is_the_aliased_remote_bookmark_or_main() {
-        for (alias, name) in [("dev@github", "dev"), ("release/1.x@origin", "release/1.x"), ("main@origin", "main")] {
-            assert_eq!(trunk_name(alias), name);
+        for (alias, name) in [("", "main"), ("dev@github", "dev"), ("release/1.x@origin", "release/1.x"), ("main@origin", "main")] {
+            assert_eq!(trunk_name(alias), Some(name));
         }
-        for expression in ["", "root()", "latest(\n  remote_bookmarks(exact:\"main\", exact:\"origin\") |\n  root()\n)", "dev@github | main@github"] {
-            assert_eq!(trunk_name(expression), "main", "{expression}");
+        for expression in ["dev", "root()", r#""dev"@github"#, "present(dev@github)", "dev@github | main@github"] {
+            assert_eq!(trunk_name(expression), None, "{expression}");
         }
     }
 }

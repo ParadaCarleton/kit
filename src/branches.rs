@@ -455,8 +455,14 @@ impl History {
         if let Some(copied) = own.iter().copied().find(filled) {
             return at(State::Landed, copied);
         }
-        // `land-pr` fast-forwards main onto the PR's head, so only that PR tells a landed workspace from a fresh one
-        chain.iter().copied().find(filled).and_then(|tip| Some(at(self.finished(tip)?, tip))).unwrap_or(Status { state: State::Empty, commit: String::new() })
+        // `land-pr` fast-forwards main onto the PR's head, so only that PR tells a landed workspace from a fresh one. The tip is on
+        // main here, so a merge into any base landed it.
+        let ended = |tip: Place| match self.pull_requests.get(&self.commits[tip].id)?.state {
+            PullRequestState::Merged => Some(State::Landed),
+            PullRequestState::Closed => Some(State::Closed),
+            PullRequestState::Open => None,
+        };
+        chain.iter().copied().find(filled).and_then(|tip| Some(at(ended(tip)?, tip))).unwrap_or(Status { state: State::Empty, commit: String::new() })
     }
 }
 
@@ -717,7 +723,7 @@ fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Ve
     let trunk = trunk(root)?;
     let now = stamp();
     pending.into_par_iter().map(|workspace| {
-        let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(fork_point({} | {trunk}))", workspace.head), "-T", "commit_id"])?;
+        let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(heads(::{} & (::{trunk} | ::present(main))))", workspace.head), "-T", "commit_id"])?;
         Ok(Row { name: workspace.name, created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })
     }).collect()
 }
