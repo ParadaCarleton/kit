@@ -63,6 +63,33 @@ fn a_label_wins_over_an_ended_pull_request() {
     assert_eq!(status(&history(vec![request("w1", PullRequestState::Merged, "main")], "KEEPSAKE", false), "m0"), expect("landed", "w1"));
 }
 
+/// Workspace `feat` holds `w1`. Main holds its rebase `c1`, whose diff lacks a part that main already had.
+fn rebased(edited: i64, landed: i64, requests: Vec<PullRequest>) -> History {
+    let old = history(vec![], "", false);
+    let copy = Commit { change: "change w1".into(), time: landed, ..commit("c1", &[3], false, "work\n") };
+    let work = Commit { time: edited, ..commit("w1", &[3], false, "work\n") };
+    let on_main = vec![true, false, false, true];
+    History {
+        commits: vec![copy, commit("w2", &[2], true, ""), work, commit("m0", &[], false, "root\n")],
+        heads: HashMap::from([("feat".to_owned(), 1)]),
+        main_line: on_main.clone(),
+        main_by_change: HashMap::from([("change m0".to_owned(), vec![3]), ("change w1".to_owned(), vec![0])]),
+        diffs: HashMap::from([(0, vec![b"+one".to_vec()]), (2, vec![b"+one".to_vec(), b"+two".to_vec()])]),
+        base_ancestors: HashMap::from([("m0".to_owned(), vec![false, false, false, true])]),
+        on_main,
+        pull_requests: by_head(requests),
+        ..old
+    }
+}
+
+#[test]
+fn a_merged_rebase_of_the_commit_lands_its_workspace_until_an_edit() {
+    let merged = || vec![request("c1", PullRequestState::Merged, "main")];
+    assert_eq!(status(&rebased(5, 9, merged()), "m0"), expect("landed", "w1"));
+    assert_eq!(status(&rebased(10, 9, merged()), "m0"), expect("active", "w1"));
+    assert_eq!(status(&rebased(5, 9, vec![]), "m0"), expect("active", "w1"));
+}
+
 #[test]
 fn an_open_pull_request_a_later_commit_or_a_stacked_merge_keeps_the_workspace_active() {
     use PullRequestState::{Merged, Open};

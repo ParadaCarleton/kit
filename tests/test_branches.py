@@ -134,6 +134,121 @@ def test_a_prune_deletes_only_a_workspace_with_nothing_to_keep(repository: Repos
     assert not outside.exists() or (outside / "session.jsonl").is_file()
 
 
+OLD = ("--config", "debug.commit-timestamp='2026-01-02T03:04:05+00:00'")
+
+
+def nest(r: Repository, outer: str, name: str, *, work: str = "an experiment", when: tuple[str, ...] = OLD) -> Path:
+    """A workspace inside that of `outer`, on its last commit, with one commit of its own."""
+    folder = r.path(outer) / ".worktrees" / name
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    r.jj("workspace", "add", "--name", name, "-r", f'"{outer}"@-', str(folder), *when)
+    (folder / f"{name}.txt").write_text(f"{name}\n")
+    r.jj("commit", "-m", work, *when, at=folder)
+    return folder
+
+
+def test_a_prune_takes_finished_nested_workspaces_along(repository: Repository) -> None:
+    r = repository
+    workspace = r.workspace("done", work="work")
+    first = nest(r, "done", "first")
+    write("sub/.venv/pyvenv.cfg")(r, first)
+    deeper = first / ".worktrees/deeper"
+    deeper.parent.mkdir()
+    r.jj("workspace", "add", "--name", "deeper", "-r", "first@-", str(deeper), *OLD)
+    experiment = r.commit("first@-")
+    r.pull_requests({"done": "CLOSED"})
+    done = r.run("--prune")
+    assert done.returncode == 0, done.stderr
+    assert re.search(r"^pruned done with nested (first, deeper|deeper, first)$", done.stderr, re.MULTILINE)
+    assert not workspace.exists()
+    assert r.jj("workspace", "list", "-T", 'name ++ "\\n"').split() == ["default"]
+    assert r.commit(f'{experiment} & visible_heads()') == experiment, "the experiment's commit stays in the repository"
+
+
+def nested_edit(_: Repository, folder: Path) -> None:
+    (folder / "first.txt").write_text("an edit\n")
+
+
+def nested_stale(r: Repository, folder: Path) -> None:
+    r.jj("restore", "--from", "main", "--to", "first@-", *OLD)
+    assert (folder / "first.txt").is_file()
+
+
+NESTED_USES: dict[str, tuple[Callable[[Repository, Path], None], str]] = {
+    "an untracked file": (write("build/notes.txt"), "untracked build/notes.txt"),
+    "an uncommitted edit": (nested_edit, "an uncommitted edit"),
+    "a stale working copy": (nested_stale, "its check failed: "),
+    "an open PR": (lambda r, _: r.pull_requests({"done": "CLOSED", "first": "OPEN", "other": "CLOSED"}), "it holds an open PR"),
+    "a label": (lambda r, folder: r.jj("commit", "-m", "KEEP: a plan", *OLD, at=folder) and None, "a KEEP label"),
+    "a fresh commit": (lambda r, folder: r.jj("commit", "-m", "more work", at=folder) and None, "a commit of the last two days"),
+}
+
+
+@pytest.mark.parametrize("use", NESTED_USES)
+def test_a_nested_workspace_in_use_keeps_its_parent(repository: Repository, use: str) -> None:
+    r, (leave, reason) = repository, NESTED_USES[use]
+    workspace = r.workspace("done", work="work")
+    first = nest(r, "done", "first")
+    nest(r, "done", "second")
+    r.workspace("other", work="other work")
+    r.pull_requests({"done": "CLOSED", "other": "CLOSED"})
+    leave(r, first)
+    done = r.run("--prune")
+    assert done.returncode == 0, done.stderr
+    assert f"kept done: nested first: {reason}" in done.stderr and "pruned other\n" in done.stderr
+    assert (first / "first.txt").is_file() and (workspace / ".worktrees/second/second.txt").is_file()
+    assert {"done", "first", "second"} <= set(r.jj("workspace", "list", "-T", 'name ++ "\\n"').split())
+
+
+def test_a_process_in_a_nested_workspace_keeps_its_parent(repository: Repository) -> None:
+    r = repository
+    r.workspace("done", work="work")
+    first = nest(r, "done", "first")
+    r.pull_requests({"done": "CLOSED"})
+    process = subprocess.Popen(["sleep", "600"], cwd=first)
+    try:
+        assert "kept done: nested first: a process runs in it\n" in r.run("--prune").stderr
+    finally:
+        process.kill()
+        process.wait()
+    assert "pruned done with nested first\n" in r.run("--prune").stderr
+
+
+def test_the_kept_file_lists_landed_workspaces_with_unsaved_work_and_their_owners(repository: Repository) -> None:
+    r = repository
+    for name in ("clean", "noted", "edited", "outer", "busy", "unlanded"):
+        r.workspace(name, work=f"{name} work")
+    written = time.strftime("%Y-%m-%dT%H:%M:%S")
+    (r.root / "branches.tsv").write_text(f"noted\t{written}\tgardener\t{r.base}\tpurpose\n")
+    r.pull_requests(dict.fromkeys(("clean", "noted", "edited", "outer", "busy"), "CLOSED"))
+    write("build/notes.txt")(r, r.path("noted"))
+    for name in ("edited", "unlanded"):
+        (r.path(name) / "late.txt").write_text("late\n")
+        r.jj("status", at=r.path(name))  # any jj command takes the edit into the working-copy commit
+    nested = nest(r, "outer", "inner")
+    (nested / "late.txt").write_text("late\n")
+    r.jj("status", at=nested)
+    nest(r, "busy", "fresh", when=())
+    kept = r.root.parent / "kept.json"
+    statuses = r.statuses("--prune", "--kept-file", str(kept))
+    assert statuses == {"clean": "closed, pruned", "noted": "closed, kept", "edited": "edited", "outer": "closed, kept", "busy": "closed, kept", "unlanded": "active", "inner": "active", "fresh": "active"}
+    assert json.loads(kept.read_text()) == [
+        {"name": "edited", "owner": "unlogged", "folder": str(r.path("edited")), "reason": "an uncommitted edit"},
+        {"name": "noted", "owner": "gardener", "folder": str(r.path("noted")), "reason": "untracked build/notes.txt"},
+        {"name": "outer", "owner": "unlogged", "folder": str(r.path("outer")), "reason": "nested inner: an uncommitted edit"},
+    ]
+    assert r.run("--kept-file", str(kept)).returncode == 2
+
+
+def test_a_folder_beside_the_nested_workspaces_keeps_their_parent(repository: Repository) -> None:
+    r = repository
+    r.workspace("done", work="work")
+    nest(r, "done", "first")
+    write(".worktrees/loose/notes.txt")(r, r.path("done"))
+    r.pull_requests({"done": "CLOSED"})
+    assert "kept done: untracked .worktrees/loose/notes.txt\n" in r.run("--prune").stderr
+
+
 def test_a_kept_workspace_says_how_many_files_it_holds(repository: Repository) -> None:
     workspace = repository.workspace("done", work="work")
     repository.pull_requests({"done": "MERGED"})
