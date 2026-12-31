@@ -10,6 +10,7 @@ import pytest
 from conftest import LINKS
 
 SESSION = "0f0f0f0f-1111-2222-3333-444444444444"
+OTHER = "9f9f9f9f-1111-2222-3333-444444444444"
 CREATED = "https://github.com/owner/name/pull/7\n"
 
 
@@ -45,6 +46,7 @@ esac
         if not patch.exists():
             return None
         path, _, body = patch.read_text().partition("\n")
+        patch.unlink()
         assert path == "repos/owner/name/pulls/7"
         return body.removeprefix("body=").removesuffix("\n")
 
@@ -73,14 +75,30 @@ def test_an_empty_description_becomes_the_line(hook: Hook, body: str | None) -> 
     assert hook.run("gh pr create --fill") == f"Session: gardener ({SESSION})"
 
 
-def test_an_edit_that_dropped_the_line_gets_it_back(hook: Hook) -> None:
+@pytest.mark.parametrize("editor", [SESSION, OTHER])
+def test_an_edit_that_dropped_the_line_gets_the_opener_s_line_back(hook: Hook, editor: str) -> None:
+    hook.run("gh pr create --fill")
     hook.serve("New text.", age=timedelta(days=9))
-    assert hook.run("GH_REPO=owner/name gh pr edit 7 --body-file text.md") == f"New text.\n\nSession: gardener ({SESSION})"
+    assert hook.run("GH_REPO=owner/name gh pr edit 7 --body-file text.md", session_id=editor) == f"New text.\n\nSession: gardener ({SESSION})"
 
 
-def test_a_signed_pr_keeps_its_session(hook: Hook) -> None:
-    hook.serve("Text.\n\nSession: other (1234)\n\nMore.")
+def test_a_line_that_the_description_already_has_comes_back_after_an_edit(hook: Hook) -> None:
+    hook.serve("Text.\r\n\r\nSession: other (1234)\r\n\r\nMore.", age=timedelta(days=5))
     assert hook.run("gh pr edit 7 --title x") is None
+    hook.serve("New text.", age=timedelta(days=5))
+    assert hook.run("gh pr edit 7 --body 'New text.'") == "New text.\n\nSession: other (1234)"
+
+
+@pytest.mark.parametrize("age", [timedelta(), timedelta(days=5)])
+@pytest.mark.parametrize("command", ["gh pr edit 7 --base dev", "gh pr edit 7 --add-label ci", "gh pr edit 8 --title x; gh pr view 7 --json url -q .url"])
+def test_an_edit_signs_no_pr_whose_session_is_unknown(hook: Hook, command: str, age: timedelta) -> None:
+    hook.serve("Another session's work.", age=age)
+    assert hook.run(command) is None
+
+
+@pytest.mark.parametrize("command", ["env GH_TOKEN=x gh pr create --fill", "if ! gh pr create --fill; then exit 1; fi", "timeout 60 gh pr create --fill", "url=$(gh pr create --fill); echo $url"])
+def test_a_create_inside_another_command_is_signed(hook: Hook, command: str) -> None:
+    assert hook.run(command) == f"Fix the gate.\n\nSession: gardener ({SESSION})"
 
 
 def test_an_older_pr_in_the_output_of_a_create_stays_unsigned(hook: Hook) -> None:

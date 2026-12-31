@@ -1,6 +1,7 @@
 //! End a PR's description with the session that opened it: a Claude Code `PostToolUse` hook for `Bash`.
 //!
-//! An edit can replace the whole description, so `gh pr edit` gets the line back.
+//! An edit can replace the whole description, so each PR's line is kept in a file, and `gh pr edit` gets that line back.
+//! An edit adds no new line: the session that edits a PR may not be the one that opened it.
 //! A public repository gets the session's ID alone, because a session's name can tell what a private project is about.
 use crate::process::{Failure, Outcome, fail, quiet, read};
 use jiff::{SignedDuration, Timestamp};
@@ -8,19 +9,20 @@ use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
 pub const HELP: &str = "\
 Reads the hook event on stdin. Add it to ~/.claude/settings.json under hooks.PostToolUse, matcher Bash.
-The line is `Session: NAME (ID)`, or `Session: ID` in a public repository. A description that has one keeps it.";
+The line is `Session: NAME (ID)`, or `Session: ID` in a public repository. A description that has one keeps it.
+~/.local/state/kit/sessions/OWNER/NAME/NUMBER keeps the line of each PR, for an edit that drops it.";
 
 /// The output beside a `gh pr create` can show the address of an older PR, which another session may own.
 const NEW: SignedDuration = SignedDuration::from_mins(15);
-static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+(create|edit)\b").expect("a literal pattern"));
+static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[\s;&|(`])gh\s+pr\s+(create|edit)\b").expect("a literal pattern"));
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^https://github\.com/([\w.-]+/[\w.-]+)/pull/([0-9]+)\s*$").expect("a literal pattern"));
-static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Session: \S").expect("a literal pattern"));
+static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Session: \S.*$").expect("a literal pattern"));
 
 #[derive(Deserialize)]
 struct Event {
@@ -94,16 +96,29 @@ fn invalid(what: &str) -> impl Fn(serde_json::Error) -> Failure {
     move |error| fail(1, format!("kit sign-pr: {what}: {error}"))
 }
 
-fn sign(event: &Event, name: Option<&str>, repository: &str, number: &str, edited: bool) -> Outcome {
+/// Give the PR its line back, or give a line to a PR that `created` a moment ago. `kept` is the file of the PR's line.
+fn sign(event: &Event, name: Option<&str>, repository: &str, number: &str, created: bool, kept: &Path) -> Outcome {
     let path = format!("repos/{repository}/pulls/{number}");
     let request: PullRequest = serde_json::from_str(&read(&["gh", "api", &path])?).map_err(invalid(&path))?;
-    let created: Timestamp = request.created_at.parse().map_err(|error| fail(1, format!("kit sign-pr: {path}: {error}")))?;
+    let opened: Timestamp = request.created_at.parse().map_err(|error| fail(1, format!("kit sign-pr: {path}: {error}")))?;
     let body = request.body.unwrap_or_default();
-    if SIGNED.is_match(&body) || !(edited || Timestamp::now().duration_since(created) < NEW) {
-        return Ok(());
+    if let Some(line) = SIGNED.find(&body) {
+        return keep(kept, line.as_str().trim_end());
     }
-    let signed = format!("{}\n\n{}", body.trim_end(), event.signature(name, request.base.repo.private));
+    let line = match fs::read_to_string(kept) {
+        Ok(line) => line,
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+        Err(_) if created && Timestamp::now().duration_since(opened) < NEW => event.signature(name, request.base.repo.private),
+        Err(_) => return Ok(()),
+    };
+    keep(kept, &line)?;
+    let signed = format!("{}\n\n{line}", body.trim_end());
     quiet(&["gh", "api", "-X", "PATCH", &path, "-f", &format!("body={}", signed.trim_start())])
+}
+
+fn keep(kept: &Path, line: &str) -> Outcome {
+    fs::create_dir_all(kept.parent().expect("a file in the state folder"))?;
+    Ok(fs::write(kept, line)?)
 }
 
 pub fn main() -> Outcome {
@@ -118,7 +133,8 @@ pub fn main() -> Outcome {
     let name = session_name(&home.join(".claude/sessions"), &event.session_id);
     let requests: BTreeSet<(&str, &str)> = ADDRESS.captures_iter(&event.tool_response.stdout).map(|found| found.extract().1).map(|[repository, number]| (repository, number)).collect();
     for (repository, number) in requests {
-        sign(&event, name.as_deref(), repository, number, calls.contains("edit"))?;
+        let kept = home.join(".local/state/kit/sessions").join(repository).join(number);
+        sign(&event, name.as_deref(), repository, number, calls.contains("create"), &kept)?;
     }
     Ok(())
 }
