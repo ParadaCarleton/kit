@@ -37,6 +37,19 @@ pub fn jj(directory: &Path, words: &[&str]) -> Outcome<String> {
     Ok(String::from_utf8_lossy(&read_in(directory, &[&["jj", "--ignore-working-copy"], words].concat())?).trim().to_owned())
 }
 
+/// The branch that PRs land on, from the setting `revset-aliases."trunk()"`, or `main` without one. `jj git clone` writes the
+/// setting for the remote's default branch. Change it with `jj config set --repo 'revset-aliases."trunk()"' NAME@REMOTE`.
+pub fn trunk(directory: &Path) -> Outcome<String> {
+    let alias = jj(directory, &["config", "list", "--include-defaults", r#"revset-aliases."trunk()""#, "-T", r#"if(source != "default", value.as_string())"#])?;
+    trunk_name(&alias).map(str::to_owned).ok_or_else(|| fail(1, format!("kit: the jj setting trunk() is {alias:?}; it must be NAME@REMOTE")))
+}
+
+/// The branch of the alias `NAME@REMOTE`; `main` without an alias.
+fn trunk_name(alias: &str) -> Option<&str> {
+    static REMOTE_BOOKMARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_./-]+)@[A-Za-z0-9_.-]+$").expect("a literal pattern"));
+    if alias.is_empty() { Some("main") } else { Some(REMOTE_BOOKMARK.captures(alias)?.get(1)?.as_str()) }
+}
+
 /// Recognize the workspace name reserved for reviewers.
 pub fn is_review(workspace: &str) -> bool {
     workspace.starts_with("review-")
@@ -57,4 +70,19 @@ pub fn main_checkout(start: &Path) -> Outcome<PathBuf> {
 /// The local time as `branches.tsv` writes it.
 pub fn stamp() -> String {
     TimeZone::system().to_datetime(Timestamp::now()).strftime("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_trunk_is_the_aliased_remote_bookmark_or_main() {
+        for (alias, name) in [("", "main"), ("dev@github", "dev"), ("release/1.x@origin", "release/1.x"), ("main@origin", "main")] {
+            assert_eq!(trunk_name(alias), Some(name));
+        }
+        for expression in ["dev", "root()", r#""dev"@github"#, "present(dev@github)", "dev@github | main@github"] {
+            assert_eq!(trunk_name(expression), None, "{expression}");
+        }
+    }
 }

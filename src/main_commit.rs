@@ -1,9 +1,10 @@
-//! Commit the named Markdown files of this workspace (board, plan, memory) straight onto main and push them.
+//! Commit the named Markdown files of this workspace (board, plan, memory) straight onto main, or the
+//! branch that `checkout::trunk` names, and push them.
 //!
 //! Edits to other files stay uncommitted, so another session's edits stay out. Code lands through a PR: this refuses
 //! any path but `.md`, and a run without a change. It rebases onto main first: `land-pr` in another workspace may
 //! have moved main under it.
-use crate::checkout::{fetch_preserving_commits, jj_preserving_commits};
+use crate::checkout::{fetch_preserving_commits, jj_preserving_commits, trunk};
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, quiet, read, read_bytes, token};
 use rustix::fs::{FlockOperation, fcntl_lock};
 use std::fs::{File, OpenOptions};
@@ -159,10 +160,10 @@ fn commit_files(message: &str, files: &[Named], progress: &mut Progress) -> Outc
 }
 
 /// Refuse a commit that jj changed between the checks on disk and the commit: a moved parent, a conflict or an emptied file.
-fn check_commit(target: &str, base: &str, files: &[Named]) -> Outcome {
+fn check_commit(target: &str, base: &str, trunk: &str, files: &[Named]) -> Outcome {
     let parent = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("exactly(parents({target}), 1)"), "--no-graph", "-T", "commit_id"])?;
     if parent != base {
-        return Err(fail(1, format!("main-commit: {target} is not a direct child of fetched main {base}. Nothing pushed.")));
+        return Err(fail(1, format!("main-commit: {target} is not a direct child of fetched {trunk} {base}. Nothing pushed.")));
     }
     if !read(&["jj", "--ignore-working-copy", "log", "-r", &format!("{target} & conflicts()"), "--no-graph", "-T", "commit_id"])?.is_empty() {
         return Err(fail(1, format!("main-commit: commit {target} has conflicts. Resolve them, then rerun. Nothing pushed.")));
@@ -183,36 +184,37 @@ fn check_commit(target: &str, base: &str, files: &[Named]) -> Outcome {
     Ok(())
 }
 
-/// Push `target` as main. Git's refs move first and jj imports them, so jj's `main` never leads Git's: a push by jj left
+/// Push `target` as `trunk`. Git's refs move first and jj imports them, so jj's `main` never leads Git's: a push by jj left
 /// Git's `github/main` behind for seconds, and a jj command in another workspace then moved main back to it.
-fn push(target: &str, progress: &mut Progress) -> Outcome {
+fn push(target: &str, trunk: &str, progress: &mut Progress) -> Outcome {
     let git_directory = format!("--git-dir={}", read(&["jj", "--ignore-working-copy", "git", "root"])?);
     let git = |words: &[&str]| quiet(&[&["git", git_directory.as_str()], words].concat());
     let revision = |name: &str| read(&["git", &git_directory, "rev-parse", name]);
+    let (local, published) = (format!("refs/heads/{trunk}"), format!("refs/remotes/github/{trunk}"));
     progress.unpushed = None;
-    progress.hint = format!(" Could not verify whether main was pushed. Fetch github and check commit {target} before retrying.");
-    if let Err(push_failure) = git(&["push", "--quiet", "github", &format!("{target}:refs/heads/main")]) {
+    progress.hint = format!(" Could not verify whether {trunk} was pushed. Fetch github and check commit {target} before retrying.");
+    if let Err(push_failure) = git(&["push", "--quiet", "github", &format!("{target}:refs/heads/{trunk}")]) {
         // A connection can break after the remote took the push.
-        git(&["fetch", "--quiet", "github", "+refs/heads/main:refs/remotes/github/main"])?;
-        if let Err(failure) = git(&["merge-base", "--is-ancestor", target, "refs/remotes/github/main"]) {
+        git(&["fetch", "--quiet", "github", &format!("+refs/heads/{trunk}:{published}")])?;
+        if let Err(failure) = git(&["merge-base", "--is-ancestor", target, &published]) {
             if failure.code == 1 {
                 progress.unpushed = Some(target.to_owned());
-                progress.hint = String::from(" The push of main failed.");
+                progress.hint = format!(" The push of {trunk} failed.");
                 return Err(Failure { code: failure.code, ..push_failure });
             }
             return Err(failure);
         }
     }
-    progress.hint = String::from(" main is pushed.");
-    let landed = revision("refs/remotes/github/main")?;
-    let local_main = revision("refs/heads/main")?;
+    progress.hint = format!(" {trunk} is pushed.");
+    let landed = revision(&published)?;
+    let local_main = revision(&local)?;
     if git(&["merge-base", "--is-ancestor", &local_main, &landed]).is_err() {
-        progress.hint += " Local main holds a commit that GitHub lacks.";
+        progress.hint = format!(" {trunk} is pushed. Local {trunk} holds a commit that GitHub lacks.");
         return Err(Failure { code: 1, message: None });
     }
     // Git refuses the update if another workspace moved local main after the check.
-    if git(&["update-ref", "refs/heads/main", &landed, &local_main]).is_err() {
-        progress.hint += " Another command moved local main during the run.";
+    if git(&["update-ref", &local, &landed, &local_main]).is_err() {
+        progress.hint = format!(" {trunk} is pushed. Another command moved local {trunk} during the run.");
         return Err(Failure { code: 1, message: None });
     }
     jj_preserving_commits(&["--ignore-working-copy", "git", "import"])
@@ -233,8 +235,9 @@ fn separate_copies(target: &str) -> Outcome {
 }
 
 fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
-    fetch_preserving_commits(&["--remote", "github", "--branch", "main"])?;
-    let base = read(&["jj", "--ignore-working-copy", "log", "-r", "exactly(main@github, 1)", "--no-graph", "-T", "commit_id"])?;
+    let trunk = trunk(Path::new("."))?;
+    fetch_preserving_commits(&["--remote", "github", "--branch", &trunk])?;
+    let base = read(&["jj", "--ignore-working-copy", "log", "-r", &format!("exactly({trunk}@github, 1)"), "--no-graph", "-T", "commit_id"])?;
     let files: Vec<Named> = paths
         .iter()
         .map(|path| Named { path, fileset: format!(r#"file:"{}""#, path.replace('\\', r"\\").replace('"', r#"\""#)) })
@@ -244,13 +247,13 @@ fn commit(message: &str, paths: &[String], progress: &mut Progress) -> Outcome {
     // Another session may have edited the same lines on main; jj then commits conflict markers without complaint.
     if !read(&["jj", "log", "-r", "@", "--no-graph", "-T", r#"if(conflict, "conflict")"#])?.is_empty() {
         let conflicted = read(&["jj", "resolve", "--list"])?.replace('\n', " ");
-        return Err(fail(1, format!("main-commit: rebasing onto main left a conflict in {conflicted}; resolve it, then rerun; nothing pushed")));
+        return Err(fail(1, format!("main-commit: rebasing onto {trunk} left a conflict in {conflicted}; resolve it, then rerun; nothing pushed")));
     }
     let files = changed_files(files)?;
     let target = commit_files(message, &files, progress)?;
     progress.unpushed = Some(target.clone());
-    check_commit(&target, &base, &files)?;
-    push(&target, progress)?;
-    progress.hint = format!(" Commit {target} reached main. Could not finish separating leftover copies. Inspect them with `jj log -r 'divergent()'`.");
+    check_commit(&target, &base, &trunk, &files)?;
+    push(&target, &trunk, progress)?;
+    progress.hint = format!(" Commit {target} reached {trunk}. Could not finish separating leftover copies. Inspect them with `jj log -r 'divergent()'`.");
     separate_copies(&target)
 }

@@ -18,6 +18,7 @@ fn history(requests: Vec<PullRequest>, top: &str, landed: bool) -> History {
         main_by_change.insert("change w1".to_owned(), vec![1]);
     }
     History {
+        trunk: "dev".into(),
         commits,
         heads: HashMap::from([("feat".to_owned(), 0)]),
         main_line: on_main.clone(),
@@ -51,6 +52,7 @@ fn an_open_pull_request_at_a_commit_wins_then_the_newest() {
 fn a_pull_request_that_ended_at_the_workspace_head_lands_or_closes_it() {
     // a squash merge copies no commit
     assert_eq!(status(&history(vec![request("w1", PullRequestState::Merged, "main")], "", false), "m0"), expect("landed", "w1"));
+    assert_eq!(status(&history(vec![request("w1", PullRequestState::Merged, "dev")], "", false), "m0"), expect("landed", "w1"));
     assert_eq!(status(&history(vec![request("w1", PullRequestState::Closed, "parent")], "", false), "m0"), expect("closed", "w1"));
 }
 

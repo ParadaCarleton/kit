@@ -1,12 +1,13 @@
-//! Rebase the named branches onto GitHub's main, and refuse when that would move another session's work.
+//! Rebase the named branches onto GitHub's main, or onto the branch that `checkout::trunk` names, and refuse when that would move another session's work.
 //!
 //! `jj rebase` takes every descendant along: other workspaces' working copies, other branches and merges that stand on the
 //! branch. This tool lists them and changes nothing instead.
-use crate::checkout::{fetch_preserving_commits, is_review};
+use crate::checkout::{fetch_preserving_commits, is_review, trunk};
 use crate::github::github_remote;
 use crate::process::{Failure, Outcome, carries, fail, limit_silent_http, read, show, token};
 use clap::Args;
 use serde::Deserialize;
+use std::path::Path;
 
 pub const HELP: &str = "\
 Run it in any workspace of the repository. It fetches main first.
@@ -29,7 +30,7 @@ pub struct Arguments {
 
 /// A bookmark that fits between the quotes of a revset.
 fn bookmark_name(text: &str) -> Result<String, String> {
-    if text.is_empty() || text == "main" || text.contains(['"', '\\', '\n']) { Err("name a branch other than main".to_owned()) } else { Ok(text.to_owned()) }
+    if text.is_empty() || text.contains(['"', '\\', '\n']) { Err("this names no branch".to_owned()) } else { Ok(text.to_owned()) }
 }
 
 fn refuse(message: impl AsRef<str>) -> Failure {
@@ -107,12 +108,16 @@ fn others_work(operation: &str, own: &str, branches: &[String]) -> Outcome<Vec<S
 pub fn main(arguments: &Arguments) -> Outcome {
     limit_silent_http()?;
     let branches = &arguments.branches;
+    let trunk = trunk(Path::new("."))?;
+    if branches.iter().any(|branch| *branch == trunk || branch == "main") {
+        return Err(refuse(format!("name a branch other than main and {trunk}; nothing moved")));
+    }
     let remote = github_remote("rebase-onto-main")?;
-    fetch_preserving_commits(&["--ignore-working-copy", "--remote", &remote, "--branch", "main"])?;
+    fetch_preserving_commits(&["--ignore-working-copy", "--remote", &remote, "--branch", &trunk])?;
     read(&["jj", "log", "--no-graph", "-r", "@", "-T", "commit_id"])?;
     let operation = latest_operation()?;
-    let main = format!("remote_bookmarks(exact:main, remote=exact:{})", serde_json::json!(remote));
-    let onto = bookmark_target(&operation, &main, &format!("main@{remote}"))?;
+    let main = format!("remote_bookmarks(exact:{}, remote=exact:{})", serde_json::json!(trunk), serde_json::json!(remote));
+    let onto = bookmark_target(&operation, &main, &format!("{trunk}@{remote}"))?;
     let patterns: Vec<String> = branches.iter().map(|branch| format!("exact:{}", serde_json::json!(branch))).collect();
     let mut pinned = vec![format!("exactly(exactly({main}, 1) ~ {onto}, 0)")];
     let mut heads = Vec::new();

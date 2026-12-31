@@ -4,7 +4,7 @@
 //! jj adds it with no files, the tracked files whose content matches the revision are copied, and `jj sparse reset` checks
 //! out the rest. A file that differs from the revision is never copied, so an interrupted run leaves no stale edit.
 //! Copy selected ignored files from the main checkout. Read the patterns from its `.worktreeinclude`.
-use crate::checkout::{jj, main_checkout, stamp};
+use crate::checkout::{jj, main_checkout, stamp, trunk};
 use crate::process::{Failure, Outcome, fail, hushed_in, read_in, shell_code};
 use clap::Args;
 use std::collections::HashSet;
@@ -47,7 +47,7 @@ pub struct Arguments {
     /// One line on what the branch is for
     #[arg(long, value_parser = one_field, required_unless_present = "inside")]
     purpose: Option<String>,
-    /// The commit to start from; a branch starts from `main` without it
+    /// The commit to start from; without it, a branch starts from the branch that PRs land on
     #[arg(long)]
     rev: Option<String>,
     /// Copy matching files from this checkout; without it, from the workspace that will hold the new one
@@ -221,8 +221,11 @@ pub fn main(arguments: &Arguments) -> Outcome {
         return Err(refuse(format_args!("branches.tsv already logs a branch {name}: pick a new name")));
     }
     // a revset of several commits would make the workspace a merge of them. This call takes a snapshot, so `@` holds the latest edits.
-    let revision = rev.as_deref().unwrap_or("main");
-    let found = read_in(&parent, &["jj", "log", "--no-graph", "-r", revision, "-T", r#"commit_id ++ "\n""#])?;
+    let revision = match rev {
+        Some(revision) => revision.clone(),
+        None => trunk(&root)?,
+    };
+    let found = read_in(&parent, &["jj", "log", "--no-graph", "-r", &revision, "-T", r#"commit_id ++ "\n""#])?;
     let found = String::from_utf8_lossy(&found);
     let commits: Vec<&str> = found.split_whitespace().collect();
     let [base] = commits[..] else {

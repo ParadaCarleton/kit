@@ -15,16 +15,17 @@ LAND_PR = Path(__file__).resolve().parents[1] / "target/links/land-pr"
 GH = """#!/bin/sh
 case "$*" in
   *baseRefName*)
-    if [ "$RETARGET" = 1 ] && [ "$(cat "$STUB/races")" = 1 ]; then echo stack-base; else echo main; fi ;;
+    if [ "$RETARGET" = 1 ] && [ "$(cat "$STUB/races")" = 1 ]; then echo stack-base; else echo "$BASE"; fi ;;
   *isCrossRepository*) echo false ;;
   *"view 307"*headRefName*) echo stacked ;;
-  *headRefName*) echo feature ;;
+  *headRefName*) echo "$HEAD_BRANCH" ;;
   *pulls*) if [ -f "$STUB/stacked-pr" ]; then echo 307; fi ;;
   *headRefOid*) "$REAL_GIT" --git-dir="$SERVER" rev-parse feature ;;
   *nameWithOwner*) echo owner/name ;;
   *mergeable*) echo MERGEABLE ;;
   *"--json state"*) echo MERGED ;;
-  *"--json comments"*) echo "Review: codex" ;;
+  *"Claude review"*) printf '%s' "$VERDICT" ;;
+  *"--json comments"*) echo "$HEADERS" ;;
 esac
 """
 
@@ -80,6 +81,7 @@ class Landing:
     validated_head: str
     remote_head: str
     main_subjects: list[str]
+    trunk_subjects: list[str]
 
 
 class RunCommand(Protocol):
@@ -96,9 +98,11 @@ def advance_main(run: RunCommand, folder: Path, filename: str) -> None:
 
 def land(
     tmp_path: Path, races: int, other_file: str, *, rewrite_main: bool = False, downgrade_julia: bool = False, move_feature: bool = False,
-    merge_on_recheck: bool = False, retarget: bool = False, prepare: Callable[[RunCommand], None] | None = None,
+    merge_on_recheck: bool = False, retarget: bool = False, trunk: str = "main", base: str | None = None, headers: str = "Review: codex",
+    verdict: str = "", head: str = "feature",     prepare: Callable[[RunCommand], None] | None = None,
 ) -> Landing:
-    """Land a PR while `races` pushes of `other_file` win. `prepare` gets a function that runs a command in a folder, before the landing."""
+    """Land a PR while `races` pushes of `other_file` win. `prepare` gets a function that runs a command in a folder, before the landing. A `trunk`
+    other than main is a second branch at main, set as the branch that PRs land on. The PR targets `base`, by default the trunk."""
     git, server = str(shutil.which("git")), tmp_path / "server.git"
     config = tmp_path / "gitconfig"
     config.write_text('[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n')
@@ -109,7 +113,8 @@ def land(
                                 "REAL_GIT": git, "REAL_JJ": str(shutil.which("jj")), "SERVER": str(server), "STUB": str(tmp_path), "RACES": str(races),
                                 "OTHER_FILE": other_file, "REWRITE_MAIN": "1" if rewrite_main else "0",
                                 "OTHER_CONTENT": 'julia = "1.13"' if downgrade_julia else "", "MOVE_FEATURE": "1" if move_feature else "0",
-                                "MERGE_ON_RECHECK": "1" if merge_on_recheck else "0", "RETARGET": "1" if retarget else "0"}
+                                "MERGE_ON_RECHECK": "1" if merge_on_recheck else "0", "RETARGET": "1" if retarget else "0",
+                                "BASE": base or trunk, "HEADERS": headers, "HEAD_BRANCH": head}
 
     def run(*command: str, folder: Path = tmp_path) -> str:
         return subprocess.run(command, cwd=folder, env=environment, check=True, capture_output=True, text=True).stdout.strip()
@@ -127,6 +132,10 @@ def land(
         run(git, "commit", "-qm", "withdrawn", folder=tmp_path / "other")
     run(git, "push", "-q", "origin", "main", folder=tmp_path / "other")
     run("jj", "git", "clone", "--colocate", "--remote", "github", str(server), "main-checkout")
+    if trunk != "main":
+        run("jj", "bookmark", "create", trunk, "-r", "main", folder=tmp_path / "main-checkout")
+        run("jj", "git", "push", "--remote", "github", "-b", trunk, folder=tmp_path / "main-checkout")
+        run("jj", "config", "set", "--repo", 'revset-aliases."trunk()"', f"{trunk}@github", folder=tmp_path / "main-checkout")
     run("jj", "workspace", "add", "../work", folder=tmp_path / "main-checkout")
     work = tmp_path / "work"
     feature = work / ("Package/src/feature.jl" if downgrade_julia else "feature.md")
@@ -137,16 +146,17 @@ def land(
     run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=work)
     if prepare is not None:
         prepare(run)
-    head = run(git, f"--git-dir={server}", "rev-parse", "feature")
+    head_commit = run(git, f"--git-dir={server}", "rev-parse", "feature")
     for name, text in (("gh", GH), ("git", GIT), ("jj", JJ)):
         (stubs / name).write_text(text)
         (stubs / name).chmod(0o755)
     (tmp_path / "races").write_text("0")
-    result = subprocess.run([str(LAND_PR), "306", "--expect-head", head], cwd=work, capture_output=True, text=True, check=False,
-                            env=environment | {"PATH": f"{stubs}:{os.environ['PATH']}"})
+    result = subprocess.run([str(LAND_PR), "306", "--expect-head", head_commit], cwd=work, capture_output=True, text=True, check=False,
+                            env=environment | {"VERDICT": verdict.replace("HEAD", head_commit[:12]), "PATH": f"{stubs}:{os.environ['PATH']}"})
     remote_head = run(git, f"--git-dir={server}", "for-each-ref", "--format=%(objectname)", "refs/heads/feature")
-    return Landing(run=result, validated_head=head, remote_head=remote_head,
-                   main_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines())
+    return Landing(run=result, validated_head=head_commit, remote_head=remote_head,
+                   main_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", "main").splitlines(),
+                   trunk_subjects=run(git, f"--git-dir={server}", "log", "--format=%s", trunk).splitlines())
 
 
 @pytest.mark.parametrize("races", [0, 1, 3])
@@ -428,3 +438,41 @@ def test_resting_workspace_refusal_on_retry_names_the_already_published_head(tmp
     assert landing.remote_head and landing.remote_head != landing.validated_head
     assert f"The last fetched head of feature was {landing.remote_head}" in landing.run.stderr
     assert "nothing pushed" not in landing.run.stderr
+
+
+def test_land_pr_lands_on_the_trunk_that_the_repository_sets(tmp_path: Path) -> None:
+    landing = land(tmp_path, 0, "other.md", trunk="dev", headers="a remark", verdict="Claude review: PASS at HEAD")
+    assert landing.run.returncode == 0, landing.run.stderr
+    assert landing.trunk_subjects == ["feature", "start"] and landing.main_subjects == ["start"]
+    assert landing.remote_head == ""
+
+
+@pytest.mark.parametrize(("options", "reason"), [
+    ({"base": "main"}, "PRs land on dev now; run: gh pr edit 306 --base dev"),
+    ({"verdict": "Claude review: CHANGES NEEDED at HEAD"}, "does not say PASS"),
+    ({"verdict": "Claude review: PASS at 0000000000"}, "does not say PASS"),
+    ({"headers": "a remark"}, "no comment starting `Review:`"),
+    ({"head": "main"}, "PR 306 comes from main"),
+    ({"head": "dev"}, "PR 306 comes from dev"),
+])
+def test_land_pr_refuses_a_wrong_branch_or_a_missing_pass(tmp_path: Path, options: dict[str, str], reason: str) -> None:
+    landing = land(tmp_path, 0, "other.md", trunk="dev", **options)
+    assert landing.run.returncode == 1 and reason in landing.run.stderr, landing.run.stderr
+    assert landing.trunk_subjects == landing.main_subjects == ["start"] and landing.remote_head
+
+
+def test_land_pr_refuses_a_branch_with_commits_of_main_that_the_trunk_lacks(tmp_path: Path) -> None:
+    def main_moves_below_the_feature(run: RunCommand) -> None:
+        advance_main(run, tmp_path / "other", "note.md")
+        run("jj", "git", "fetch", "--remote", "github", folder=tmp_path / "work")
+        run("jj", "rebase", "-b", "feature", "-d", "main@github", folder=tmp_path / "work")
+        run("jj", "git", "push", "--remote", "github", "-b", "feature", folder=tmp_path / "work")
+
+    landing = land(tmp_path, 0, "other.md", trunk="dev", prepare=main_moves_below_the_feature)
+    assert landing.run.returncode == 1 and "holds commits of main that dev lacks" in landing.run.stderr, landing.run.stderr
+    assert landing.trunk_subjects == ["start"] and landing.main_subjects == ["other", "start"]
+
+
+def test_land_pr_on_main_ignores_a_claude_review(tmp_path: Path) -> None:
+    landing = land(tmp_path, 0, "other.md", headers="a remark", verdict="Claude review: PASS at HEAD")
+    assert landing.run.returncode == 1 and "no comment starting `Review:`" in landing.run.stderr
