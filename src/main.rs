@@ -5,6 +5,7 @@ mod checkout;
 mod find_macdev;
 mod github;
 mod install;
+mod jj_git;
 mod land_pr;
 mod main_commit;
 mod new_branch;
@@ -64,6 +65,12 @@ enum Tool {
     NewBranch(new_branch::Arguments),
     /// Install this binary as `~/.local/bin/kit`, with a link for each tool that sessions call by name
     Install,
+    /// Run git for jj, without force for the branches that PRs land on
+    #[command(after_help = jj_git::HELP, disable_help_flag = true)]
+    JjGit {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<OsString>,
+    },
     /// Commit the named Markdown files straight onto main and push them
     MainCommit { message: String, files: Vec<String> },
     /// Merge one reviewed PR into main at its reviewed commit, retarget its stacked PRs and delete its branch
@@ -111,6 +118,7 @@ fn main() -> ExitCode {
         Tool::Branches { open, prune, kept_file } => branches::main(open, prune, kept_file.as_deref()),
         Tool::NewBranch(arguments) => new_branch::main(&arguments),
         Tool::Install => install::main(),
+        Tool::JjGit { words } => jj_git::main(words),
         Tool::MainCommit { message, files } => main_commit::main(&message, &files),
         Tool::LandPr { pr, expect_head } => land_pr::main(&pr.to_string(), expect_head.as_deref()),
         Tool::SignPr => sign_pr::main(),
