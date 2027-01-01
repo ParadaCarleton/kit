@@ -1,5 +1,6 @@
 //! End a PR's description with the session that opened it: a Claude Code `PostToolUse` hook for `Bash`.
 //!
+//! A command often hides the output of `gh`, so the hook reads the account's newest PRs from GitHub and finds the command's own.
 //! An edit can replace the whole description, so each PR's line is kept in a file, and `gh pr edit` gets that line back.
 //! An edit adds no new line: the session that edits a PR may not be the one that opened it.
 //! A public repository gets the session's ID alone, because a session's name can tell what a private project is about.
@@ -12,6 +13,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 pub const HELP: &str = "\
 Reads the hook event on stdin. Add it to ~/.claude/settings.json under hooks.PostToolUse, matcher Bash.
@@ -20,8 +22,15 @@ The line is `Session: NAME (ID)`, or `Session: ID` in a public repository. A des
 
 /// The output beside a `gh pr create` can show the address of an older PR, which another session may own.
 const NEW: SignedDuration = SignedDuration::from_mins(15);
+
+/// The PRs of this account that changed last, in every repository.
+const NEWEST: &str = "{viewer{pullRequests(first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number url body createdAt headRefName baseRepository{nameWithOwner isPrivate}}}}}";
+
+/// The waits before each new look for a PR that `gh pr create` opened: GitHub can list it late.
+const WAITS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)];
+
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[\s;&|(`])gh\s+pr\s+(create|edit)\b").expect("a literal pattern"));
-static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^https://github\.com/([\w.-]+/[\w.-]+)/pull/([0-9]+)\s*$").expect("a literal pattern"));
+static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:--head|-H)[=\s]+["']?([\w./-]+)"#).expect("a literal pattern"));
 static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Session: \S.*$").expect("a literal pattern"));
 
 #[derive(Deserialize)]
@@ -47,20 +56,21 @@ struct Response {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PullRequest {
-    body: Option<String>,
-    created_at: String,
-    base: Base,
+    number: u32,
+    url: String,
+    body: String,
+    created_at: Timestamp,
+    head_ref_name: String,
+    base_repository: Repository,
 }
 
 #[derive(Deserialize)]
-struct Base {
-    repo: Repository,
-}
-
-#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Repository {
-    private: bool,
+    name_with_owner: String,
+    is_private: bool,
 }
 
 /// An entry of Claude Code's registry of running sessions.
@@ -96,24 +106,38 @@ fn invalid(what: &str) -> impl Fn(serde_json::Error) -> Failure {
     move |error| fail(1, format!("kit sign-pr: {what}: {error}"))
 }
 
-/// Give the PR its line back, or give a line to a PR that `created` a moment ago. `kept` is the file of the PR's line.
-fn sign(event: &Event, name: Option<&str>, repository: &str, number: &str, created: bool, kept: &Path) -> Outcome {
-    let path = format!("repos/{repository}/pulls/{number}");
-    let request: PullRequest = serde_json::from_str(&read(&["gh", "api", &path])?).map_err(invalid(&path))?;
-    let opened: Timestamp = request.created_at.parse().map_err(|error| fail(1, format!("kit sign-pr: {path}: {error}")))?;
-    let body = request.body.unwrap_or_default();
-    if let Some(line) = SIGNED.find(&body) {
+/// Whether `word` stands alone somewhere in `text`.
+fn names(text: &str, word: &str) -> bool {
+    text.split(|mark: char| !mark.is_ascii_alphanumeric()).any(|found| found == word)
+}
+
+/// Whether the command opened `request` a moment ago. Its output shows the address, or its `--head` names the branch.
+fn opened(event: &Event, request: &PullRequest) -> bool {
+    let shown = event.tool_response.stdout.lines().any(|line| line.trim_end() == request.url);
+    let named = || HEAD.captures_iter(&event.tool_input.command).any(|head| head[1] == request.head_ref_name);
+    Timestamp::now().duration_since(request.created_at) < NEW && (shown || named())
+}
+
+/// Give a PR of the command its line back, or its first line when the command opened it. `kept` is the file of the PR's line.
+fn sign(event: &Event, name: Option<&str>, request: &PullRequest, new: bool, kept: &Path) -> Outcome {
+    if let Some(line) = SIGNED.find(&request.body) {
         return keep(kept, line.as_str().trim_end());
     }
     let line = match fs::read_to_string(kept) {
         Ok(line) => line,
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-        Err(_) if created && Timestamp::now().duration_since(opened) < NEW => event.signature(name, request.base.repo.private),
+        Err(_) if new => event.signature(name, request.base_repository.is_private),
         Err(_) => return Ok(()),
     };
     keep(kept, &line)?;
-    let signed = format!("{}\n\n{line}", body.trim_end());
+    let path = format!("repos/{}/pulls/{}", request.base_repository.name_with_owner, request.number);
+    let signed = format!("{}\n\n{line}", request.body.trim_end());
     quiet(&["gh", "api", "-X", "PATCH", &path, "-f", &format!("body={}", signed.trim_start())])
+}
+
+fn newest() -> Outcome<Vec<PullRequest>> {
+    let listing = read(&["gh", "api", "graphql", "-f", &format!("query={NEWEST}"), "--jq", ".data.viewer.pullRequests.nodes"])?;
+    serde_json::from_str(&listing).map_err(invalid("the newest PRs"))
 }
 
 fn keep(kept: &Path, line: &str) -> Outcome {
@@ -131,10 +155,23 @@ pub fn main() -> Outcome {
     }
     let home = std::env::home_dir().ok_or_else(|| fail(1, "kit sign-pr: no home directory"))?;
     let name = session_name(&home.join(".claude/sessions"), &event.session_id);
-    let requests: BTreeSet<(&str, &str)> = ADDRESS.captures_iter(&event.tool_response.stdout).map(|found| found.extract().1).map(|[repository, number]| (repository, number)).collect();
-    for (repository, number) in requests {
-        let kept = home.join(".local/state/kit/sessions").join(repository).join(number);
-        sign(&event, name.as_deref(), repository, number, calls.contains("create"), &kept)?;
+    let sign_all = || -> Outcome<bool> {
+        let mut found = false;
+        for request in newest()? {
+            let new = calls.contains("create") && opened(&event, &request);
+            let edited = calls.contains("edit") && (names(&event.tool_input.command, &request.number.to_string()) || event.tool_response.stdout.contains(&request.url));
+            if new || edited {
+                let kept = home.join(".local/state/kit/sessions").join(&request.base_repository.name_with_owner).join(request.number.to_string());
+                sign(&event, name.as_deref(), &request, new, &kept)?;
+            }
+            found |= new;
+        }
+        Ok(found)
+    };
+    let mut waits = WAITS.iter();
+    while !sign_all()? && calls.contains("create") {
+        let Some(wait) = waits.next() else { break };
+        std::thread::sleep(*wait);
     }
     Ok(())
 }

@@ -26,15 +26,25 @@ class Hook:
         (folder / "gh").write_text(f'''#!/bin/sh
 case "$2" in
   -X) printf '%s\\n' "$4" "$6" > {folder}/patch ;;
-  *) echo "$2" >> {folder}/reads; cat {folder}/pr.json ;;
+  graphql) echo look >> {folder}/reads
+    if [ "$(wc -l < {folder}/reads)" -gt "$(cat {folder}/late)" ]; then cat {folder}/prs.json; else echo '[]'; fi ;;
 esac
 ''')
         (folder / "gh").chmod(0o755)
+        self.list_after(0)
         self.serve("Fix the gate.\n")
 
-    def serve(self, body: str | None, *, private: bool = True, age: timedelta = timedelta()) -> None:
-        created = (datetime.now(UTC) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
-        (self.folder / "pr.json").write_text(json.dumps({"body": body, "created_at": created, "base": {"repo": {"private": private}}}))
+    def list_after(self, looks: int) -> None:
+        """Let GitHub list the PR only after this many looks."""
+        (self.folder / "late").write_text(str(looks))
+
+    def serve(self, body: str, *, private: bool = True, age: timedelta = timedelta()) -> None:
+        """List PR 7 of the branch `gate`, and an unsigned PR that another session opened a moment ago."""
+        def listed(number: int, head: str, text: str, created: datetime) -> dict[str, object]:
+            return {"number": number, "url": f"https://github.com/owner/name/pull/{number}", "body": text, "createdAt": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "headRefName": head, "baseRepository": {"nameWithOwner": "owner/name", "isPrivate": private}}
+        now = datetime.now(UTC)
+        (self.folder / "prs.json").write_text(json.dumps([listed(17, "gate-of-another-session", "Theirs.", now), listed(7, "gate", body, now - age)]))
 
     def run(self, command: str, stdout: str = CREATED, **fields: str) -> str | None:
         """The description that the hook writes after `command`, if any."""
@@ -69,9 +79,8 @@ def test_a_subagent_and_a_resumed_conversation_are_named(hook: Hook) -> None:
     assert hook.run("gh pr create --fill", agent_type="planner", transcript_path="/chats/first-id.jsonl") == "Fix the gate.\n\nSession: gardener (first-id), subagent planner"
 
 
-@pytest.mark.parametrize("body", [None, ""])
-def test_an_empty_description_becomes_the_line(hook: Hook, body: str | None) -> None:
-    hook.serve(body)
+def test_an_empty_description_becomes_the_line(hook: Hook) -> None:
+    hook.serve("")
     assert hook.run("gh pr create --fill") == f"Session: gardener ({SESSION})"
 
 
@@ -99,6 +108,30 @@ def test_an_edit_signs_no_pr_whose_session_is_unknown(hook: Hook, command: str, 
 @pytest.mark.parametrize("command", ["env GH_TOKEN=x gh pr create --fill", "if ! gh pr create --fill; then exit 1; fi", "timeout 60 gh pr create --fill", "url=$(gh pr create --fill); echo $url"])
 def test_a_create_inside_another_command_is_signed(hook: Hook, command: str) -> None:
     assert hook.run(command) == f"Fix the gate.\n\nSession: gardener ({SESSION})"
+
+
+@pytest.mark.parametrize("head", ["--head gate", "--head=gate", "-H 'gate'"])
+@pytest.mark.parametrize("output", ["", "  - See `gh event listen --help` for other event types.\n"])
+def test_a_create_whose_output_hides_the_address_is_signed_by_its_branch(hook: Hook, head: str, output: str) -> None:
+    """Regression: 149 of 347 creates showed no address, mostly because `tail -1` kept a tip that `gh` prints after it."""
+    assert hook.run(f"gh pr create --draft {head} --title x | tail -1", output) == f"Fix the gate.\n\nSession: gardener ({SESSION})"
+
+
+@pytest.mark.parametrize(("looks", "signed"), [(2, True), (9, False)])
+def test_a_create_waits_for_a_pr_that_github_lists_late(hook: Hook, looks: int, signed: bool) -> None:
+    hook.list_after(looks)
+    assert (hook.run("gh pr create --head gate") is not None) == signed
+    assert (hook.folder / "reads").read_text().count("look") == 3
+
+
+def test_a_create_that_names_no_listed_pr_signs_none(hook: Hook) -> None:
+    assert hook.run("gh pr create --head other --body 'Stacked on gate, PR 7'", "") is None
+
+
+def test_an_edit_that_hides_the_address_gets_the_line_back(hook: Hook) -> None:
+    hook.run("gh pr create --head gate")
+    hook.serve("New text.")
+    assert hook.run("gh pr edit --repo owner/name 7 --body-file text.md >/dev/null", "") == f"New text.\n\nSession: gardener ({SESSION})"
 
 
 def test_an_older_pr_in_the_output_of_a_create_stays_unsigned(hook: Hook) -> None:
