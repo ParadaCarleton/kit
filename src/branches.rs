@@ -479,7 +479,7 @@ impl History {
         if let Some(copied) = own.iter().copied().find(filled) {
             return at(State::Landed, copied);
         }
-        // `land-pr` fast-forwards main onto the PR's head, so only that PR tells a landed workspace from a fresh one. The tip is on
+        // After a fast-forward of main onto the PR's head, only that PR tells a landed workspace from a fresh one. The tip is on
         // main here, so a merge into any base landed it.
         let ended = |tip: Place| match self.pull_requests.get(&self.commits[tip].id)?.state {
             PullRequestState::Merged => Some(State::Landed),

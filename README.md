@@ -10,3 +10,5 @@ A link named after a tool runs that tool, so callers keep the old names.
 - PRs land on the branch in jj's setting `trunk()`, or on `main` without one. `jj git clone` sets it to the remote's default
   branch. For another branch, run `jj config set --repo 'revset-aliases."trunk()"' NAME@REMOTE` in the repository.
   Every tool here then reads `main` as NAME.
+- `land-pr` lets GitHub merge the reviewed commit with a merge commit. No commit gets a new id, so the PRs stacked on it keep
+  their reviews. It rebases nothing and moves no working copy.

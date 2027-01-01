@@ -42,12 +42,15 @@ def test_a_new_branch_starts_at_dev_and_reads_empty(ahead: Repository) -> None:
     assert ahead.statuses()["feature"] == "empty"
 
 
-def test_a_branch_landed_on_dev_reads_landed(ahead: Repository) -> None:
+@pytest.mark.parametrize("merge", [False, True], ids=["fast-forward", "merge commit"])
+def test_a_branch_landed_on_dev_reads_landed(ahead: Repository, merge: bool) -> None:
     done = ahead.tool("new_branch", "done", "--owner", "tester", "--purpose", "a purpose")
     assert done.returncode == 0, done.stderr
     (ahead.path("done") / "done.txt").write_text("done\n")
     ahead.jj("commit", "-m", "work of done", at=ahead.path("done"))
-    ahead.jj("bookmark", "set", "dev", "-r", "done@-")
+    if merge:
+        ahead.jj("new", "--no-edit", "dev", "done@-", "-m", "Merge pull request #1")
+    ahead.jj("bookmark", "set", "dev", "-r", "children(done@-) & merges()" if merge else "done@-")
     ahead.pull_requests({"done": "MERGED"})
     listing = ahead.tools / "listing.json"
     listing.write_text(listing.read_text().replace('"main"', '"dev"'))
@@ -76,7 +79,7 @@ def test_a_fresh_workspace_on_a_main_ahead_of_dev_reads_empty(ahead: Repository)
 
 
 def test_work_landed_on_dev_still_reads_landed_after_main_takes_over(ahead: Repository) -> None:
-    test_a_branch_landed_on_dev_reads_landed(ahead)
+    test_a_branch_landed_on_dev_reads_landed(ahead, merge=False)
     ahead.jj("bookmark", "set", "main", "-r", "dev")
     ahead.jj("config", "set", "--repo", 'revset-aliases."trunk()"', "main@github")
     assert ahead.statuses()["done"] == "landed"
