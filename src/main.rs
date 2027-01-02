@@ -9,9 +9,11 @@ mod jj_git;
 mod land_pr;
 mod main_commit;
 mod new_branch;
+mod pr_comments;
 mod process;
 mod rebase_onto_main;
 mod review;
+mod sessions;
 mod sign_pr;
 mod transcripts;
 mod wait_until;
@@ -84,6 +86,19 @@ enum Tool {
     /// End a PR's description with the session that opened it (a Claude Code hook)
     #[command(after_help = sign_pr::HELP)]
     SignPr,
+    /// Put a message in front of a running Claude Code session on this machine, and wake it if it is idle
+    Tell {
+        /// The session's name or ID
+        session: String,
+        text: String,
+    },
+    /// Tell each Claude Code session about new comments and reviews on the PRs that it opened
+    #[command(after_help = pr_comments::HELP)]
+    PrComments {
+        /// The session that hears of a PR whose own session is unknown or does not run
+        #[arg(long, value_name = "SESSION")]
+        fallback: Option<String>,
+    },
     /// Rebase your branches onto main; refuse when that would move another session's work
     #[command(after_help = rebase_onto_main::HELP)]
     RebaseOntoMain(rebase_onto_main::Arguments),
@@ -122,6 +137,8 @@ fn main() -> ExitCode {
         Tool::MainCommit { message, files } => main_commit::main(&message, &files),
         Tool::LandPr { pr, expect_head } => land_pr::main(&pr.to_string(), expect_head.as_deref()),
         Tool::SignPr => sign_pr::main(),
+        Tool::Tell { session, text } => sessions::main(&session, &text),
+        Tool::PrComments { fallback } => pr_comments::main(fallback.as_deref()),
         Tool::RebaseOntoMain(arguments) => rebase_onto_main::main(&arguments),
     };
     match outcome {
