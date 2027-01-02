@@ -31,6 +31,18 @@ fn forces(word: &OsStr) -> bool {
     lease.is_some_and(|lease| lands(lease.split_once(':').map_or(lease, |(reference, _)| reference)))
 }
 
+/// The landing branch that the refspec `word` writes.
+fn written(word: &OsStr) -> Option<&str> {
+    let refspec = word.to_str()?;
+    Some(refspec.split_once(':').map_or(refspec, |(_, target)| target)).filter(|reference| lands(reference))
+}
+
+/// The landing branch that the push `words` would force in a form other than a lease on that branch.
+fn forced(words: &[OsString]) -> Option<&str> {
+    let all = words.iter().any(|word| ["--force", "-f", "--force-with-lease", "--mirror"].iter().any(|force| word == force));
+    words.iter().filter(|word| all || word.to_str().is_some_and(|text| text.starts_with('+'))).find_map(|word| written(word))
+}
+
 /// The landing branch that the refspec `word` deletes.
 fn deleted(word: &OsStr) -> Option<&str> {
     word.to_str()?.strip_prefix(':').filter(|reference| lands(reference))
@@ -43,6 +55,9 @@ fn plain(words: Vec<OsString>) -> Outcome<Vec<OsString>> {
     }
     if let Some(reference) = words.iter().find_map(|word| deleted(word)) {
         return Err(fail(1, format!("kit jj-git: this push would delete {reference} on the remote")));
+    }
+    if let Some(reference) = forced(&words) {
+        return Err(fail(1, format!("kit jj-git: this push would force {reference} on the remote")));
     }
     Ok(words.into_iter().filter(|word| !forces(word)).collect())
 }
@@ -72,6 +87,16 @@ mod tests {
         ] {
             assert_eq!(plain(words(given)).unwrap(), words(kept), "{given}");
         }
+    }
+
+    #[test]
+    fn a_push_may_not_force_a_landing_branch_in_another_form() {
+        for force in ["--force", "-f", "--force-with-lease"] {
+            assert!(plain(words(&format!("push {force} -- github 2b:refs/heads/dev"))).is_err(), "{force}");
+            assert!(plain(words(&format!("push {force} -- github 2b:refs/heads/topic"))).is_ok(), "{force}");
+        }
+        assert!(plain(words("push -- github 3c:refs/heads/topic +2b:refs/heads/main")).is_err());
+        assert!(plain(words("push -- github +3c:refs/heads/topic 2b:refs/heads/main")).is_ok());
     }
 
     #[test]
