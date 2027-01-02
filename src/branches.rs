@@ -415,6 +415,11 @@ impl History {
         Ok(history)
     }
 
+    /// The commit on which the workspace `name` stands.
+    fn head(&self, name: &str) -> &str {
+        &self.commits[self.heads[name]].id
+    }
+
     /// The commits of `main` with the change id or the non-empty description of the commit at `place`.
     fn main_copies(&self, place: Place) -> Vec<Place> {
         let commit = &self.commits[place];
@@ -779,53 +784,58 @@ impl Pruner<'_> {
         Ok(Ok(nested.into_iter().map(|(workspace, _)| workspace.name).collect()))
     }
 
-    /// Recheck a landed or closed workspace before pruning.
+    /// Prune the workspace of `row`, which `seen` found landed or closed at the commit `head`.
     /// Report the reason when the workspace must stay.
-    fn prune(&self, row: &Row) -> Outcome<(Status, Pruning)> {
-        let outcome = self.checked_prune(row);
+    fn prune(&self, row: &Row, seen: &Status, head: &str) -> Outcome<(Status, Pruning)> {
+        let outcome = self.checked_prune(row, seen, head);
         if outcome.is_err() {
             self.failed.store(true, Ordering::SeqCst);
         }
         outcome
     }
 
-    fn checked_prune(&self, row: &Row) -> Outcome<(Status, Pruning)> {
-        let history = History::load(self.root, &BTreeSet::from([row.base.as_str()]), &[&row.name], self.pull_requests.clone())?;
-        let status = history.status(&row.name, &row.base);
+    fn keep(&self, row: &Row, workspace: PathBuf, reason: Kept) -> Pruning {
+        eprintln!("kept {}: {reason}", row.name);
+        if let Kept::Unsaved(reason) = reason {
+            self.unsaved.lock().expect("no other prune panicked").push((workspace, reason));
+        }
+        Pruning::Kept
+    }
+
+    fn checked_prune(&self, row: &Row, seen: &Status, head: &str) -> Outcome<(Status, Pruning)> {
         let workspace = self.root.join(".worktrees").join(&row.name);
-        if !status.state.prunable() || !workspace.is_dir() {
-            return Ok((status, Pruning::Untouched));
+        if !workspace.is_dir() {
+            return Ok((seen.clone(), Pruning::Untouched));
         }
         if !self.owns_directory(&row.name, &workspace)? {
             eprintln!("kept {}: {} does not match the registered workspace", row.name, workspace.display());
-            return Ok((status, Pruning::Kept));
+            return Ok((seen.clone(), Pruning::Kept));
         }
         if row.describes(&workspace)? != Some(true) {
             eprintln!("kept {}: its row in branches.tsv is older than the workspace", row.name);
-            return Ok((status, Pruning::Kept));
+            return Ok((seen.clone(), Pruning::Kept));
         }
-        let expected = &history.commits[history.heads[&row.name]].id;
-        let mut checked = self.check(&workspace, expected)?;
+        if let Err(reason) = self.check(&workspace, head)? {
+            return Ok((seen.clone(), self.keep(row, workspace, reason)));
+        }
+        // The history takes seconds and much memory to read, so only a workspace that is about to go reads it again.
+        let history = History::load(self.root, &BTreeSet::from([row.base.as_str()]), &[&row.name], self.pull_requests.clone())?;
+        let status = history.status(&row.name, &row.base);
+        if !status.state.prunable() {
+            return Ok((status, Pruning::Untouched));
+        }
         let forgetting = self.forget.lock().expect("no other prune panicked");
         if self.failed.load(Ordering::SeqCst) {
             return Ok((status, Pruning::Untouched));
         }
-        if checked.is_ok() {
-            checked = if self.owns_directory(&row.name, &workspace)? {
-                self.check(&workspace, expected)?
-            } else {
-                Err(Kept::InUse("the registered workspace changed directories".to_owned()))
-            };
-        }
+        let checked = if self.owns_directory(&row.name, &workspace)? {
+            self.check(&workspace, history.head(&row.name))?
+        } else {
+            Err(Kept::InUse("the registered workspace changed directories".to_owned()))
+        };
         let nested = match checked {
             Ok(nested) => nested,
-            Err(reason) => {
-                eprintln!("kept {}: {reason}", row.name);
-                if let Kept::Unsaved(reason) = reason {
-                    self.unsaved.lock().expect("no other prune panicked").push((workspace, reason));
-                }
-                return Ok((status, Pruning::Kept));
-            }
+            Err(reason) => return Ok((status, self.keep(row, workspace, reason))),
         };
         let names: Vec<&str> = std::iter::once(&row.name).chain(&nested).map(String::as_str).collect();
         jj(self.root, &[&["workspace", "forget"], &names[..]].concat())?;
@@ -898,7 +908,10 @@ fn list(open: bool, prune: bool, fallback: Option<&str>) -> Outcome {
         let candidates: Vec<usize> = live.iter().copied().filter(|number| statuses[number].0.state.prunable()).collect();
         let leftovers = leftovers::clear(&root, &folders.values().map(PathBuf::as_path).collect())?;
         let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), leftovers: &leftovers, unsaved: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
-        let results: Vec<Outcome<(usize, (Status, Pruning))>> = candidates.par_iter().map(|number| Ok((*number, pruner.prune(&rows[*number])?))).collect();
+        let results: Vec<Outcome<(usize, (Status, Pruning))>> = candidates.par_iter().map(|number| {
+            let row = &rows[*number];
+            Ok((*number, pruner.prune(row, &statuses[number].0, history.head(&row.name))?))
+        }).collect();
         statuses.extend(results.into_iter().collect::<Outcome<Vec<_>>>()?);
         if let Some(fallback) = fallback {
             let mut unsaved = pruner.unsaved.into_inner().expect("no prune panicked");

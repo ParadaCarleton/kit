@@ -396,6 +396,31 @@ def test_a_prune_preserves_work_committed_after_classification(repository: Repos
     assert (workspace / "new-work.txt").read_text() == "new work\n"
 
 
+def test_folders_that_stay_or_are_gone_cost_no_read_of_the_history(repository: Repository) -> None:
+    r = repository
+    jj_binary, reads = shutil.which("jj"), r.path("reads")
+    assert jj_binary is not None
+    r.env.update({"REAL_JJ": jj_binary, "READS": str(reads)})
+    wrapper = r.tools / "jj"
+    wrapper.write_text('#!/bin/sh\ncase "$*" in *"-r ::("*) echo read >> "$READS" ;; esac\nexec "$REAL_JJ" "$@"\n')
+    wrapper.chmod(0o755)
+
+    def reads_of_a_prune() -> int:
+        reads.write_text("")
+        r.run("--prune")
+        return len(reads.read_text().splitlines())
+
+    alone = reads_of_a_prune()
+    for name in ("kept", "gone"):
+        r.workspace(name, work=name)
+    write("build/notes")(r, r.root / ".worktrees/kept")
+    r.pull_requests({"kept": "CLOSED", "gone": "CLOSED"})
+    shutil.rmtree(r.root / ".worktrees/gone")
+    assert reads_of_a_prune() == alone > 0
+    (r.root / ".worktrees/kept/build/notes").unlink()
+    assert reads_of_a_prune() > alone and not (r.root / ".worktrees/kept").exists()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 folder")
 def test_a_folder_it_cannot_read_stops_the_prune(repository: Repository) -> None:
     workspace = repository.workspace("done", work="work")
