@@ -222,7 +222,7 @@ fn review_request(place: &Place, folder: &Path, slice: &str, revset: &str) -> Ou
     let diff = if let Some(operation) = &operation {
         run(&["jj", "--at-op", operation, "diff", "--git", "-r", revset], &place.workspace)?
     } else {
-        run(&["git", "diff", revset], &place.workspace)?
+        run(&["git", "diff", "--no-ext-diff", "--no-color", revset], &place.workspace)?
     };
     if diff.trim().is_empty() {
         return Err(refuse(format!("revset {revset} has an empty diff")));

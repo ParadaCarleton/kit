@@ -115,6 +115,22 @@ def test_a_review_primes_a_session_then_asks_in_a_fix_workspace(repo: Path, tmp_
     assert len(calls(tmp_path)) == 3  # the session is kept, so no second primer
 
 
+def test_a_git_review_reads_a_plain_diff_whatever_the_user_configured(tmp_path: Path, repo: Path) -> None:
+    clone = tmp_path / "clone"
+    (tmp_path / "bin/fancy").write_text("#!/bin/sh\necho side by side\n")
+    (tmp_path / "bin/fancy").chmod(0o755)
+    (tmp_path / ".gitconfig").write_text('[user]\nname = Test\nemail = test@example.com\n[diff]\nexternal = fancy\n[color]\ndiff = always\n')
+    shutil.copytree(repo / ".claude", clone / ".claude")
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
+        subprocess.run(["git", *command], cwd=clone, check=True, capture_output=True)
+    (clone / "code.py").write_text("x = 1\n")
+    for command in (["add", "."], ["commit", "-qm", "change"]):
+        subprocess.run(["git", *command], cwd=clone, check=True, capture_output=True)
+    done = review(clone, "demo", "HEAD~1..HEAD")
+    assert done.returncode == 0, done.stderr
+    assert "\n+x = 1\n" in Path(done.stdout.strip()).with_suffix(".diff").read_text()
+
+
 def test_review_lists_only_its_fixes_when_the_reviewed_change_rebases(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     subprocess.run(["jj", "describe", "-m", "reviewed change"], cwd=repo, check=True, capture_output=True)
     monkeypatch.setenv("REBASE_REVIEWED_CHANGE", str(repo))
