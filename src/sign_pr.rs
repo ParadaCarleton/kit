@@ -4,21 +4,24 @@
 //! An edit can replace the whole description, so each PR's line is kept in a file, and `gh pr edit` gets that line back.
 //! An edit adds no new line: the session that edits a PR may not be the one that opened it.
 //! A public repository gets the session's ID alone, because a session's name can tell what a private project is about.
+//! The hook also notes when a session ran a command that comments, so `kit pr-comments` tells no session of its own comment.
 use crate::process::{Failure, Outcome, fail, quiet, read};
+use crate::sessions::registered;
 use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 pub const HELP: &str = "\
 Reads the hook event on stdin. Add it to ~/.claude/settings.json under hooks.PostToolUse, matcher Bash.
 The line is `Session: NAME (ID)`, or `Session: ID` in a public repository. A description that has one keeps it.
-~/.local/state/kit/sessions/OWNER/NAME/NUMBER keeps the line of each PR, for an edit that drops it.";
+~/.local/state/kit/sessions/OWNER/NAME/NUMBER keeps the line of each PR, for an edit that drops it.
+~/.local/state/kit/commented/ID/ keeps the times of the session's `gh pr comment` and `gh pr review` commands for a day.";
 
 /// The output beside a `gh pr create` can show the address of an older PR, which another session may own.
 const NEW: SignedDuration = SignedDuration::from_mins(15);
@@ -31,6 +34,7 @@ const WAITS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)
 
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[\s;&|(`])gh\s+pr\s+(create|edit)\b").expect("a literal pattern"));
 static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:--head|-H)[=\s]+["']?([\w./-]+)"#).expect("a literal pattern"));
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[\s;&|(`])gh\s+pr\s+(comment|review)\b").expect("a literal pattern"));
 static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Session: \S.*$").expect("a literal pattern"));
 
 #[derive(Deserialize)]
@@ -38,6 +42,8 @@ struct Event {
     session_id: String,
     transcript_path: Option<String>,
     agent_type: Option<String>,
+    #[serde(default)]
+    duration_ms: i64,
     tool_input: Input,
     #[serde(default)]
     tool_response: Response,
@@ -73,14 +79,6 @@ struct Repository {
     is_private: bool,
 }
 
-/// An entry of Claude Code's registry of running sessions.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Running {
-    session_id: String,
-    name: Option<String>,
-}
-
 impl Event {
     /// The ID that names the conversation's transcript. A resumed session can carry another one.
     fn conversation(&self) -> &str {
@@ -96,10 +94,50 @@ impl Event {
     }
 }
 
-/// The name of the running session `id`. An entry can vanish or change during the read.
-fn session_name(registry: &Path, id: &str) -> Option<String> {
-    let entries = fs::read_dir(registry).ok()?.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.extension().is_some_and(|extension| extension == "json"));
-    entries.filter_map(|path| serde_json::from_str::<Running>(&fs::read_to_string(path).ok()?).ok()).find(|entry| entry.session_id == id)?.name
+/// The name and ID in the `Session:` line of a description, or the ID alone. A description without the line names nobody.
+pub fn signed_by(body: &str) -> Vec<String> {
+    let Some(line) = SIGNED.find(body) else { return Vec::new() };
+    let signer = line.as_str().trim_start_matches("Session: ").trim_end();
+    let Some((name, rest)) = signer.rsplit_once(" (") else { return vec![signer.to_owned()] };
+    vec![name.to_owned(), rest.split(')').next().unwrap_or(rest).to_owned()]
+}
+
+fn commands(home: &Path, session: &str) -> PathBuf {
+    home.join(".local/state/kit/commented").join(session)
+}
+
+/// Note the time span of a command that comments: one empty file, since parallel commands end at once. Drop the notes of older days.
+fn note_comment(event: &Event, home: &Path) -> Outcome {
+    let folder = commands(home, &event.session_id);
+    fs::create_dir_all(&folder)?;
+    let now = Timestamp::now();
+    for (path, span) in spans(&folder)? {
+        if now.duration_since(span.1) > SignedDuration::from_hours(24) {
+            fs::remove_file(path)?;
+        }
+    }
+    let start = now - SignedDuration::from_millis(event.duration_ms);
+    Ok(fs::write(folder.join(format!("{}-{}", start.as_millisecond(), now.as_millisecond())), "")?)
+}
+
+/// The notes in `folder`: each file with the start and end in its name.
+fn spans(folder: &Path) -> Outcome<Vec<(PathBuf, (Timestamp, Timestamp))>> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let time = |text: &str| Timestamp::from_millisecond(text.parse().ok()?).ok();
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+    Ok(paths.filter_map(|path| {
+        let span = path.file_name()?.to_str()?.split_once('-').and_then(|(start, end)| Some((time(start)?, time(end)?)))?;
+        Some((path, span))
+    }).collect())
+}
+
+/// Whether the session ran a command that comments at the time `at`, which GitHub's clock gives in whole seconds.
+pub fn commented(home: &Path, session: &str, at: Timestamp) -> Outcome<bool> {
+    const CLOCKS: SignedDuration = SignedDuration::from_secs(3);
+    Ok(spans(&commands(home, session))?.iter().any(|(_, (start, end))| (*start - CLOCKS..=*end + CLOCKS).contains(&at)))
 }
 
 fn invalid(what: &str) -> impl Fn(serde_json::Error) -> Failure {
@@ -150,11 +188,18 @@ pub fn main() -> Outcome {
     std::io::stdin().read_to_string(&mut text)?;
     let event: Event = serde_json::from_str(&text).map_err(invalid("the hook event"))?;
     let calls: BTreeSet<&str> = CALL.captures_iter(&event.tool_input.command).map(|call| call.get(1).expect("the group always matches").as_str()).collect();
-    if calls.is_empty() {
+    let comments = COMMENT.is_match(&event.tool_input.command);
+    if calls.is_empty() && !comments {
         return Ok(());
     }
     let home = std::env::home_dir().ok_or_else(|| fail(1, "kit sign-pr: no home directory"))?;
-    let name = session_name(&home.join(".claude/sessions"), &event.session_id);
+    if comments {
+        note_comment(&event, &home)?;
+    }
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let name = registered(&home).into_iter().find(|session| session.session_id == event.session_id).and_then(|session| session.name);
     let sign_all = || -> Outcome<bool> {
         let mut found = false;
         for request in newest()? {
