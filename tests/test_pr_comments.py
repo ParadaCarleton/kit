@@ -126,6 +126,25 @@ def test_the_fallback_hears_of_unsigned_prs_of_the_account_s_own_repositories(la
     assert [message.splitlines()[1:] for message in laptop.heard("gardener")] == [["- stranger/park#9: comment by stranger, https://g/9#a"]]
 
 
+@pytest.mark.parametrize("address", ["https://github.com/me/orchard.git", "git@github.com:Me/orchard", "ssh://git@github.com/me/orchard.git/"])
+def test_the_only_session_in_a_checkout_hears_of_prs_without_a_running_opener(laptop: Laptop, address: str) -> None:
+    checkouts = [laptop.folder / name for name in ("orchard", "near")]
+    for checkout, remote in zip(checkouts, (address, "https://github.com/me/old-orchard.git"), strict=True):
+        subprocess.run(["git", "init", "-q", checkout], check=True)
+        subprocess.run(["git", "-C", checkout, "remote", "add", "github", remote], check=True)
+    laptop.start("picker", "33333333-0000-0000-0000-000000000000", folder=checkouts[0])
+    laptop.start("neighbor", "44444444-0000-0000-0000-000000000000", folder=checkouts[1])
+    laptop.pull_request(7, "No line.", repository="me/orchard")["comments"].append(comment("https://g/7#a"))
+    laptop.pull_request(8, "Session: 55555555-0000-0000-0000-000000000000", repository="me/orchard")["comments"].append(comment("https://g/8#a"))
+    laptop.check()
+    assert [sorted(message.splitlines()[1:]) for message in laptop.heard("picker")] == [["- me/orchard#7: comment by me, https://g/7#a", "- me/orchard#8: comment by me, https://g/8#a"]]
+    assert laptop.heard("keeper") == laptop.heard("neighbor") == []
+    laptop.start("second-picker", "66666666-0000-0000-0000-000000000000", folder=checkouts[0])
+    laptop.pull_request(9, "No line.", repository="me/orchard")["comments"].append(comment("https://g/9#a"))
+    laptop.check()
+    assert [message.splitlines()[1:] for message in laptop.heard("keeper")] == [["- me/orchard#9: comment by me, https://g/9#a"]]
+
+
 @pytest.mark.parametrize(("command", "author", "told"), [
     ("gh pr comment 7 --body-file x.md | tail -1", "me", 0), ("cd x && gh pr review 7 --approve", "me", 0),
     ("gh pr comment 7 --body x", "stranger", 1), ("gh pr view 7 --comments", "me", 1),

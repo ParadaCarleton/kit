@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 /// An entry of Claude Code's registry of running sessions. A session without cross-session messages has no socket.
@@ -20,6 +21,7 @@ pub struct Running {
     pub session_id: String,
     pub name: Option<String>,
     messaging_socket_path: Option<PathBuf>,
+    cwd: Option<PathBuf>,
 }
 
 /// The sessions in the registry of `home`, which keeps the entry of a session that crashed. An entry can change during the read.
@@ -39,6 +41,16 @@ impl Running {
         self.session_id == name_or_id || self.name.as_deref() == Some(name_or_id)
     }
 
+    /// Whether the session's folder is a checkout of the GitHub repository `name`, such as `owner/garden`.
+    fn works_on(&self, name: &str) -> bool {
+        let Some(folder) = &self.cwd else { return false };
+        let Ok(remotes) = Command::new("git").arg("-C").arg(folder).args(["config", "--get-regexp", r"^remote\..*\.url$"]).output() else { return false };
+        String::from_utf8_lossy(&remotes.stdout).lines().any(|remote| {
+            let address = remote.trim_end_matches('/').trim_end_matches(".git").to_lowercase();
+            address.strip_suffix(&name.to_lowercase()).is_some_and(|host| host.ends_with(['/', ':']))
+        })
+    }
+
     /// Put `text` in front of the session, in the tag by which Claude Code shows who sent a message. Without it the text looks like the user's own.
     pub fn tell(&self, text: &str) -> io::Result<()> {
         let path = self.messaging_socket_path.as_ref().ok_or_else(|| io::Error::other("the session takes no messages"))?;
@@ -52,6 +64,12 @@ impl Running {
 /// The first of `names_or_ids` that runs.
 pub fn find<'a, 'b>(sessions: &'a [Running], names_or_ids: impl IntoIterator<Item = &'b str>) -> Option<&'a Running> {
     names_or_ids.into_iter().find_map(|name| sessions.iter().find(|session| session.is(name)))
+}
+
+/// The one session that works in a checkout of the GitHub repository `name`, and none when several do.
+pub fn only_one_on<'a>(sessions: &'a [Running], name: &str) -> Option<&'a Running> {
+    let mut found = sessions.iter().filter(|session| session.works_on(name));
+    found.next().filter(|_| found.next().is_none())
 }
 
 pub fn main(name_or_id: &str, text: &str) -> Outcome {

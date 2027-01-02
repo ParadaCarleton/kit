@@ -87,14 +87,14 @@ class Inboxes:
         self.inboxes: dict[str, socket.socket] = {}
         (folder / ".claude/sessions").mkdir(parents=True)
 
-    def start(self, name: str, session: str, *, pid: int | None = None) -> None:
-        """Register a session of the process `pid`, or of this one, and listen on its inbox."""
+    def start(self, name: str, session: str, *, pid: int | None = None, folder: Path | None = None) -> None:
+        """Register a session of the process `pid`, or of this one, that works in `folder`, and listen on its inbox."""
         path = self.folder / f"{name}.sock"
         self.inboxes[name] = socket.socket(socket.AF_UNIX)
         self.inboxes[name].bind(str(path))
         self.inboxes[name].listen()
         self.inboxes[name].setblocking(False)
-        entry = {"pid": pid or os.getpid(), "sessionId": session, "name": name, "messagingSocketPath": str(path)}
+        entry = {"pid": pid or os.getpid(), "sessionId": session, "name": name, "messagingSocketPath": str(path), "cwd": str(folder or self.folder)}
         (self.folder / f".claude/sessions/{name}.json").write_text(json.dumps(entry))
 
     def heard(self, name: str) -> list[str]:
