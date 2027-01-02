@@ -142,6 +142,21 @@ pub fn commented(home: &Path, session: &str, at: Timestamp) -> Outcome<bool> {
     Ok(spans(&commands(home, session))?.iter().any(|(_, (start, end))| (*start - CLOCKS..=*end + CLOCKS).contains(&at)))
 }
 
+/// Whether a command that comments runs below the process `session` now. Its comment is known once it has ended.
+pub fn commenting(session: i32) -> bool {
+    let Ok(processes) = fs::read_dir("/proc") else { return false };
+    let numbers = processes.filter_map(|process| process.ok()?.file_name().to_str()?.parse().ok());
+    numbers.filter(|number| {
+        let words = fs::read_to_string(format!("/proc/{number}/cmdline")).unwrap_or_default();
+        COMMENT.is_match(&words.replace(['\0', '\'', '"'], " "))
+    }).any(|number: i32| std::iter::successors(Some(number), |number| parent(*number)).any(|number| number == session))
+}
+
+fn parent(process: i32) -> Option<i32> {
+    let status = fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    status.lines().find_map(|line| line.strip_prefix("PPid:"))?.trim().parse().ok().filter(|parent| *parent > 0)
+}
+
 fn invalid(what: &str) -> impl Fn(serde_json::Error) -> Failure {
     move |error| fail(1, format!("kit sign-pr: {what}: {error}"))
 }

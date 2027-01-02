@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -174,6 +175,36 @@ def test_a_session_does_not_hear_of_its_own_comment(laptop: Laptop, command: str
     laptop.pull_request(8, "No line.")["comments"].append(comment("https://g/8#a"))
     laptop.check()
     assert (len(laptop.heard("gardener")), len(laptop.heard("keeper"))) == (told, 1), "another session's comment of the same moment arrives"
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
+@pytest.mark.parametrize("command", ["gh pr comment 7 --body x", "cd x && gh pr review 7 --approve"])
+def test_a_comment_waits_while_its_session_runs_a_command_that_comments(laptop: Laptop, command: str) -> None:
+    """Regression: a command that commented and then landed the PR ran for a minute, and its session heard of its own comment."""
+    running = subprocess.Popen(["sh", "-c", f"eval 'sleep 60; {command}'; :"], start_new_session=True)
+    try:
+        laptop.pull_request(7, f"Session: {GARDENER}")["comments"] += [comment("https://g/7#a"), comment("https://g/7#b", by="stranger")]
+        laptop.check()
+        assert [message.splitlines()[1:] for message in laptop.heard("gardener")] == [["- me/garden#7: comment by stranger, https://g/7#b"]]
+    finally:
+        os.killpg(running.pid, signal.SIGKILL)
+        running.wait()
+    laptop.check()
+    assert [message.splitlines()[1:] for message in laptop.heard("gardener")] == [["- me/garden#7: comment by me, https://g/7#a"]]
+    assert laptop.desktop == ""
+
+
+def test_a_registry_entry_that_changes_during_the_read_is_read_again(laptop: Laptop) -> None:
+    """Regression: a session whose entry was half written counted as ended, and the fallback heard in its place."""
+    entry = laptop.folder / ".claude/sessions/gardener.json"
+    whole = laptop.folder / "whole.json"
+    whole.write_text(entry.read_text())
+    entry.write_text(whole.read_text()[:20])
+    stub = laptop.folder / "gh"
+    stub.write_text(stub.read_text().replace("#!/bin/sh\n", f"#!/bin/sh\n(sleep 0.08; mv {whole} {entry}) >/dev/null 2>&1 &\n"))
+    laptop.pull_request(7, f"Session: {GARDENER}")["comments"].append(comment("https://g/7#a"))
+    laptop.check()
+    assert len(laptop.heard("gardener")) == 1 and laptop.heard("keeper") == []
 
 
 def test_old_notes_of_own_comments_go(laptop: Laptop) -> None:

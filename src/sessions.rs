@@ -17,18 +17,29 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Running {
-    pid: i32,
+    pub pid: i32,
     pub session_id: String,
     pub name: Option<String>,
     messaging_socket_path: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
 }
 
-/// The sessions in the registry of `home`, which keeps the entry of a session that crashed. An entry can change during the read.
+/// The session in the registry's file `path`. Claude Code rewrites it at each change of the session's status, so a read can meet half of it.
+fn entry(path: &Path) -> Option<Running> {
+    for _ in 0..5 {
+        if let Ok(session) = serde_json::from_str(&fs::read_to_string(path).ok()?) {
+            return Some(session);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    None
+}
+
+/// The sessions in the registry of `home`, which keeps the entry of a session that crashed.
 pub fn registered(home: &Path) -> Vec<Running> {
     let Ok(entries) = fs::read_dir(home.join(".claude/sessions")) else { return Vec::new() };
     let paths = entries.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.extension().is_some_and(|extension| extension == "json"));
-    paths.filter_map(|path| serde_json::from_str(&fs::read_to_string(path).ok()?).ok()).collect()
+    paths.filter_map(|path| entry(&path)).collect()
 }
 
 /// The sessions of `home` whose process runs.
