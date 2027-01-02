@@ -3,7 +3,10 @@
 import json
 import os
 import re
+import socket
 import subprocess
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -74,3 +77,44 @@ class Repository:
 @pytest.fixture
 def repository(tmp_path: Path) -> Repository:
     return Repository(tmp_path)
+
+
+class Inboxes:
+    """A home folder whose Claude Code sessions each listen on a real inbox socket."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.inboxes: dict[str, socket.socket] = {}
+        (folder / ".claude/sessions").mkdir(parents=True)
+
+    def start(self, name: str, session: str, *, pid: int | None = None) -> None:
+        """Register a session of the process `pid`, or of this one, and listen on its inbox."""
+        path = self.folder / f"{name}.sock"
+        self.inboxes[name] = socket.socket(socket.AF_UNIX)
+        self.inboxes[name].bind(str(path))
+        self.inboxes[name].listen()
+        self.inboxes[name].setblocking(False)
+        entry = {"pid": pid or os.getpid(), "sessionId": session, "name": name, "messagingSocketPath": str(path)}
+        (self.folder / f".claude/sessions/{name}.json").write_text(json.dumps(entry))
+
+    def heard(self, name: str) -> list[str]:
+        """The messages that wait in the inbox of `name`."""
+        messages = []
+        while True:
+            try:
+                connection, _ = self.inboxes[name].accept()
+            except BlockingIOError:
+                return messages
+            with connection, connection.makefile() as lines:
+                messages += [json.loads(line)["message"]["content"] for line in lines]
+
+    def close(self) -> None:
+        for inbox in self.inboxes.values():
+            inbox.close()
+
+
+@pytest.fixture
+def home() -> Iterator[Path]:
+    """A home folder with a short path: the path of a socket may have at most 107 bytes."""
+    with tempfile.TemporaryDirectory() as folder:
+        yield Path(folder)
