@@ -1,6 +1,6 @@
 //! Child processes: every failure is a value the caller handles.
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
@@ -79,6 +79,15 @@ pub fn read<S: AsRef<str>>(words: &[S]) -> Outcome<String> {
 /// Run `words` and return its stdout as bytes. Its stderr goes to ours.
 pub fn read_bytes<S: AsRef<str>>(words: &[S]) -> Outcome<Vec<u8>> {
     finished(words, command(words).stderr(Stdio::inherit()).output()).map(|output| output.stdout)
+}
+
+/// Run `words` with `input` on its stdin, and return its stdout. Its stderr goes to ours.
+pub fn read_with_input<S: AsRef<str>>(words: &[S], input: &[u8]) -> Outcome<String> {
+    let mut file = tempfile::tempfile()?; // a pipe could block both sides
+    file.write_all(input)?;
+    file.rewind()?;
+    let output = finished(words, command(words).stdin(file).stderr(Stdio::inherit()).output())?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Run `words` in `directory` and return its stdout as bytes. Its stderr goes to ours.
