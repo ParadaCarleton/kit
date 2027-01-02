@@ -98,7 +98,7 @@ class Inboxes:
         (self.folder / f".claude/sessions/{name}.json").write_text(json.dumps(entry))
 
     def heard(self, name: str) -> list[str]:
-        """The messages that wait in the inbox of `name`."""
+        """The messages that wait in the inbox of `name`, each of which must name its sender."""
         messages = []
         while True:
             try:
@@ -106,7 +106,10 @@ class Inboxes:
             except BlockingIOError:
                 return messages
             with connection, connection.makefile() as lines:
-                messages += [json.loads(line)["message"]["content"] for line in lines]
+                for line in lines:
+                    opening, *text, closing = json.loads(line)["message"]["content"].split("\n")
+                    assert (opening, closing) == ('<cross-session-message from-name="kit">', "</cross-session-message>")
+                    messages.append("\n".join(text))
 
     def close(self) -> None:
         for inbox in self.inboxes.values():
