@@ -46,7 +46,7 @@ esac
         now = datetime.now(UTC)
         (self.folder / "prs.json").write_text(json.dumps([listed(17, "gate-of-another-session", "Theirs.", now), listed(7, "gate", body, now - age)]))
 
-    def run(self, command: str, stdout: str = CREATED, **fields: str) -> str | None:
+    def run(self, command: str, stdout: str = CREATED, **fields: str | int) -> str | None:
         """The description that the hook writes after `command`, if any."""
         event = {"session_id": SESSION, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "tool_response": {"stdout": stdout, "stderr": ""}, **fields}
         env = {**os.environ, "HOME": str(self.folder), "PATH": f"{self.folder}:{os.environ['PATH']}"}
@@ -115,6 +115,16 @@ def test_a_create_inside_another_command_is_signed(hook: Hook, command: str) -> 
 def test_a_create_whose_output_hides_the_address_is_signed_by_its_branch(hook: Hook, head: str, output: str) -> None:
     """Regression: 149 of 347 creates showed no address, mostly because `tail -1` kept a tip that `gh` prints after it."""
     assert hook.run(f"gh pr create --draft {head} --title x | tail -1", output) == f"Fix the gate.\n\nSession: gardener ({SESSION})"
+
+
+@pytest.mark.parametrize(("text", "output", "age", "signed"), [
+    ("open_pr() { gh pr create --head $1 | tail -1; }; open_pr gate", "", 20, True), ("gh pr create --fill | tail -1", "Created 1 bookmarks pointing to abc gate | Fix", 20, True),
+    ("open_pr() { gh pr create --head $1 | tail -1; }; open_pr gate", "", 60, False), ("gh pr create --fill | tail -1", "gate-of-nobody other/gate", 20, False),
+])
+def test_a_create_that_hides_address_and_branch_signs_what_was_made_while_it_ran(hook: Hook, text: str, output: str, age: int, signed: bool) -> None:
+    """Regression: a function that opened three PRs took each branch as its argument and kept the last line alone."""
+    hook.serve("Fix the gate.\n", age=timedelta(seconds=age))
+    assert (hook.run(text, output, duration_ms=30_000) is not None) == signed
 
 
 @pytest.mark.parametrize(("looks", "signed"), [(2, True), (9, False)])
