@@ -98,6 +98,7 @@ def no_git_folder(_: Repository, workspace: Path) -> None:
 LEFTOVERS: dict[str, tuple[Callable[[Repository, Path], None], str | None]] = {
     "nothing": (lambda *_: None, None),
     "a cache below a subproject": (write("sub/.venv/pyvenv.cfg"), None),
+    "the cache of a notebook": (write("build/__marimo__/session/plot.py.json"), None),
     "a cache with its own ignore file": (write(".pytest_cache/.gitignore", "*\n"), None),
     "a hook backup": (write(".codex/.hooks.json.backup-20261030"), None),
     "an ignored link": (link_to_a_folder, None),
@@ -238,6 +239,18 @@ def test_the_kept_file_lists_landed_workspaces_with_unsaved_work_and_their_owner
         {"name": "outer", "owner": "unlogged", "folder": str(r.path("outer")), "reason": "nested inner: an uncommitted edit"},
     ]
     assert r.run("--kept-file", str(kept)).returncode == 2
+
+
+def test_a_reminder_names_the_folder_of_a_nested_workspace(repository: Repository) -> None:
+    r = repository
+    r.workspace("outer", work="outer work")
+    inner = nest(r, "outer", "inner")
+    r.pull_requests({"inner": "CLOSED"})
+    (inner / "late.txt").write_text("late\n")
+    r.jj("status", at=inner)
+    kept = r.root.parent / "kept.json"
+    assert r.statuses("--prune", "--kept-file", str(kept))["inner"] == "edited"
+    assert [reminder["folder"] for reminder in json.loads(kept.read_text())] == [str(inner)]
 
 
 def test_a_folder_beside_the_nested_workspaces_keeps_their_parent(repository: Repository) -> None:
