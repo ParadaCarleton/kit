@@ -26,6 +26,9 @@ The line is `Session: NAME (ID)`, or `Session: ID` in a public repository. A des
 /// The output beside a `gh pr create` can show the address of an older PR, which another session may own.
 const NEW: SignedDuration = SignedDuration::from_mins(15);
 
+/// How far GitHub's clock, which gives whole seconds, can be from ours.
+const CLOCKS: SignedDuration = SignedDuration::from_secs(3);
+
 /// The PRs of this account that changed last, in every repository.
 const NEWEST: &str = "{viewer{pullRequests(first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number url body createdAt headRefName baseRepository{nameWithOwner isPrivate}}}}}";
 
@@ -136,7 +139,6 @@ fn spans(folder: &Path) -> Outcome<Vec<(PathBuf, (Timestamp, Timestamp))>> {
 
 /// Whether the session ran a command that comments at the time `at`, which GitHub's clock gives in whole seconds.
 pub fn commented(home: &Path, session: &str, at: Timestamp) -> Outcome<bool> {
-    const CLOCKS: SignedDuration = SignedDuration::from_secs(3);
     Ok(spans(&commands(home, session))?.iter().any(|(_, (start, end))| (*start - CLOCKS..=*end + CLOCKS).contains(&at)))
 }
 
@@ -149,11 +151,20 @@ fn names(text: &str, word: &str) -> bool {
     text.split(|mark: char| !mark.is_ascii_alphanumeric()).any(|found| found == word)
 }
 
+/// Whether `branch` stands alone somewhere in `text`, and not inside a longer name of a branch or a path.
+fn mentions(text: &str, branch: &str) -> bool {
+    text.split(|mark: char| !(mark.is_ascii_alphanumeric() || "-_./".contains(mark))).any(|found| found.trim_end_matches('.') == branch)
+}
+
 /// Whether the command opened `request` a moment ago. Its output shows the address, or its `--head` names the branch.
+/// A script can hide both, with a variable as its `--head`. Then GitHub made the PR while the command ran, and the command or its output mentions the branch.
 fn opened(event: &Event, request: &PullRequest) -> bool {
-    let shown = event.tool_response.stdout.lines().any(|line| line.trim_end() == request.url);
-    let named = || HEAD.captures_iter(&event.tool_input.command).any(|head| head[1] == request.head_ref_name);
-    Timestamp::now().duration_since(request.created_at) < NEW && (shown || named())
+    let (command, output) = (&event.tool_input.command, &event.tool_response.stdout);
+    let age = Timestamp::now().duration_since(request.created_at);
+    let shown = output.lines().any(|line| line.trim_end() == request.url);
+    let mut heads = HEAD.captures_iter(command).map(|head| head[1] == request.head_ref_name).peekable();
+    let during = || age <= SignedDuration::from_millis(event.duration_ms) + CLOCKS && [command, output].iter().any(|text| mentions(text, &request.head_ref_name));
+    age < NEW && (shown || if heads.peek().is_some() { heads.any(|named| named) } else { during() })
 }
 
 /// Give a PR of the command its line back, or its first line when the command opened it. `kept` is the file of the PR's line.
