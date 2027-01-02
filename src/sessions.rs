@@ -21,7 +21,7 @@ pub struct Running {
     pub session_id: String,
     pub name: Option<String>,
     messaging_socket_path: Option<PathBuf>,
-    cwd: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
 }
 
 /// The sessions in the registry of `home`, which keeps the entry of a session that crashed. An entry can change during the read.
@@ -66,10 +66,9 @@ pub fn find<'a, 'b>(sessions: &'a [Running], names_or_ids: impl IntoIterator<Ite
     names_or_ids.into_iter().find_map(|name| sessions.iter().find(|session| session.is(name)))
 }
 
-/// The one session that works in a checkout of the GitHub repository `name`, and none when several do.
-pub fn only_one_on<'a>(sessions: &'a [Running], name: &str) -> Option<&'a Running> {
-    let mut found = sessions.iter().filter(|session| session.works_on(name));
-    found.next().filter(|_| found.next().is_none())
+/// The sessions that work in a checkout of the GitHub repository `name`.
+pub fn on<'a>(sessions: &'a [Running], name: &str) -> Vec<&'a Running> {
+    sessions.iter().filter(|session| session.works_on(name)).collect()
 }
 
 pub fn main(name_or_id: &str, text: &str) -> Outcome {

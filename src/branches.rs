@@ -97,6 +97,13 @@ impl Row {
     }
 }
 
+/// The session that made `branch`, by the newest row of `branches.tsv` in the main checkout of `folder`.
+pub fn owner(folder: &Path, branch: &str) -> Option<String> {
+    let rows = fs::read_to_string(main_checkout(folder).ok()?.join("branches.tsv")).ok()?;
+    let row = rows.lines().rev().filter_map(|line| Row::parse(line).ok()).find(|row| row.name == branch && row.owner != UNLOGGED)?;
+    Some(row.owner)
+}
+
 /// When `jj workspace add` made `workspace`, to the second: the modification time of the `.jj/repo` pointer it writes once.
 fn made(workspace: &Path) -> Outcome<Option<civil::DateTime>> {
     use std::os::unix::fs::MetadataExt;

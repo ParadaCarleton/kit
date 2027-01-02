@@ -1,8 +1,9 @@
 //! Tell each Claude Code session about new comments and reviews on the PRs that it opened.
 //!
 //! A message names the comment's author and address, and leaves its text out: anybody can comment on a public PR.
+use crate::branches;
 use crate::process::{Outcome, fail, quiet, read};
-use crate::sessions::{Running, find, only_one_on, running};
+use crate::sessions::{Running, find, on, running};
 use crate::sign_pr::{commented, signed_by};
 use crate::state;
 use jiff::{SignedDuration, Timestamp};
@@ -13,12 +14,12 @@ use std::path::Path;
 pub const HELP: &str = "\
 Run it from a timer, such as once a minute. The first run tells nobody anything.
 The line `Session: ...` in a PR's description names its session (`kit help sign-pr`).
-If that session does not run, or no line names one, the only session in a checkout of the PR's repository hears, then the fallback.
+If that session does not run, or no line names one, the session that made the branch hears (`branches.tsv`), then the only session in a checkout of the PR's repository, then the fallback.
 A comment that waits for its session also shows once on the desktop.
 ~/.local/state/kit/pr-comments.json holds what was told and what waits.";
 
 /// The PRs of this account that changed last, with their newest comments and reviews.
-const QUERY: &str = "query($after:String){viewer{login pullRequests(first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{endCursor} nodes{number body updatedAt \
+const QUERY: &str = "query($after:String){viewer{login pullRequests(first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{endCursor} nodes{number body updatedAt headRefName \
 baseRepository{nameWithOwner owner{login}} comments(last:50){nodes{url at:createdAt author{login}}} reviews(last:50){nodes{url at:submittedAt state author{login}}}}}}}";
 
 /// A session's own comment is known once its command has ended, so a comment waits this long.
@@ -53,6 +54,7 @@ struct PullRequest {
     number: u32,
     body: String,
     updated_at: Timestamp,
+    head_ref_name: String,
     base_repository: Repository,
     comments: Nodes,
     reviews: Nodes,
@@ -92,6 +94,8 @@ struct Notice {
     /// Such as `owner/garden`. Empty in a notice that an older version left waiting.
     #[serde(default)]
     repository: String,
+    #[serde(default)]
+    branch: String,
     at: Timestamp,
     /// Whether this account wrote it, so a session may have.
     ours: bool,
@@ -119,7 +123,7 @@ impl PullRequest {
             let kind = state.map_or_else(|| "comment".to_owned(), |state| format!("review ({})", state.to_lowercase().replace('_', " ")));
             let author = author.map(|account| account.login);
             let line = format!("{pr}: {kind} by {}, {url}", author.as_deref().unwrap_or("a deleted account"));
-            Some(Notice { url, line, repository: self.base_repository.name_with_owner.clone(), at, ours: author.as_deref() == Some(login), opener: opener.clone() })
+            Some(Notice { url, line, repository: self.base_repository.name_with_owner.clone(), branch: self.head_ref_name.clone(), at, ours: author.as_deref() == Some(login), opener: opener.clone() })
         }).collect()
     }
 }
@@ -156,7 +160,12 @@ fn deliver(home: &Path, notices: Vec<Notice>, fallback: Option<&str>) -> Outcome
     let mut heard: BTreeMap<&str, (&Running, Vec<Notice>)> = BTreeMap::new();
     for notice in notices {
         let opener = find(&sessions, notice.opener.iter().map(String::as_str));
-        match opener.or_else(|| only_one_on(&sessions, &notice.repository)).or_else(|| find(&sessions, fallback)) {
+        let at_work = || {
+            let there = on(&sessions, &notice.repository);
+            let maker = there.iter().filter_map(|session| session.cwd.as_deref()).find_map(|checkout| branches::owner(checkout, &notice.branch));
+            find(&sessions, maker.as_deref()).or(if let [only] = there[..] { Some(only) } else { None })
+        };
+        match opener.or_else(at_work).or_else(|| find(&sessions, fallback)) {
             Some(session) if notice.ours && commented(home, &session.session_id, notice.at)? => {}
             Some(session) => heard.entry(&session.session_id).or_insert((session, Vec::new())).1.push(notice),
             None => waiting.push(notice),
