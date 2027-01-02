@@ -39,12 +39,12 @@ impl Running {
         self.session_id == name_or_id || self.name.as_deref() == Some(name_or_id)
     }
 
-    /// Put `text` in front of the session. It reads the text as a message from another session, never as its user's words.
+    /// Put `text` in front of the session, in the tag by which Claude Code shows who sent a message. Without it the text looks like the user's own.
     pub fn tell(&self, text: &str) -> io::Result<()> {
         let path = self.messaging_socket_path.as_ref().ok_or_else(|| io::Error::other("the session takes no messages"))?;
         let mut inbox = UnixStream::connect(path)?;
         inbox.set_write_timeout(Some(Duration::from_secs(10)))?;
-        writeln!(inbox, "{}", serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}))?;
+        writeln!(inbox, "{}", serde_json::json!({"type": "user", "message": {"role": "user", "content": format!("<cross-session-message from-name=\"kit\">\n{text}\n</cross-session-message>")}}))?;
         inbox.shutdown(Shutdown::Write)
     }
 }
