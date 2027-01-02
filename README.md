@@ -12,3 +12,6 @@ A link named after a tool runs that tool, so callers keep the old names.
   Every tool here then reads `main` as NAME.
 - `land-pr` lets GitHub merge the reviewed commit with a merge commit. No commit gets a new id, so the PRs stacked on it keep
   their reviews. It rebases nothing and moves no working copy.
+- `jj git push` can drop a merge that landed a moment before, when another session has just fetched it. To stop that, run
+  `jj config set --repo git.executable-path ~/.claude/bin/jj-git` in the repository. Git then refuses each push that would
+  drop commits from `main`, `master` or `dev`. `kit help jj-git` explains it.

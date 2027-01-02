@@ -3,9 +3,9 @@ use crate::process::{Outcome, fail};
 use std::fs;
 use std::path::Path;
 
-/// The tools that sessions and ssh call by path in `~/.claude/bin`. `command-scope` stays a script of its own there: every
+/// The tools that sessions, ssh and jj call by path in `~/.claude/bin`. `command-scope` stays a script of its own there: every
 /// Claude Code command runs through it, so a bad build of `kit` must not reach it.
-const LINKS: [&str; 4] = ["find-macdev", "review", "transcripts", "wait-until"];
+const LINKS: [&str; 5] = ["find-macdev", "jj-git", "review", "transcripts", "wait-until"];
 
 /// Put a new file at `path` in one step: other sessions call these tools at any moment.
 fn replace(path: &Path, make: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {

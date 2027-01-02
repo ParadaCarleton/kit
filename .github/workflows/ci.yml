@@ -26,5 +26,5 @@ jobs:
         run: |
           cargo build --release --locked
           mkdir -p target/links
-          for tool in branches find-macdev land-pr main-commit new_branch rebase-onto-main review sign-pr transcripts wait-until; do ln -s ../release/kit "target/links/$tool"; done
+          for tool in branches find-macdev jj-git land-pr main-commit new_branch rebase-onto-main review sign-pr transcripts wait-until; do ln -s ../release/kit "target/links/$tool"; done
           uv run --no-project --with pytest --with pytest-xdist python -m pytest -q -n 4 tests
