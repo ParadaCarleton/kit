@@ -28,11 +28,11 @@ class Laptop(Inboxes):
         for tool in ("gh", "notify-send"):
             (folder / tool).chmod(0o755)
 
-    def pull_request(self, number: int, body: str, *, repository: str = "me/garden", age: timedelta = timedelta(minutes=2), page: int = 0) -> dict[str, list[dict[str, object]]]:
+    def pull_request(self, number: int, body: str, *, repository: str = "me/garden", age: timedelta = timedelta(minutes=2), page: int = 0, branch: str = "a-branch") -> dict[str, list[dict[str, object]]]:
         """List a PR, and return its lists of comments and reviews."""
         remarks: dict[str, list[dict[str, object]]] = {"comments": [], "reviews": []}
         self.pages += [[] for _ in range(page + 1 - len(self.pages))]
-        self.pages[page].append({"number": number, "body": body, "updatedAt": stamp(age), "baseRepository": {"nameWithOwner": repository, "owner": {"login": repository.split("/")[0]}},
+        self.pages[page].append({"number": number, "body": body, "updatedAt": stamp(age), "headRefName": branch, "baseRepository": {"nameWithOwner": repository, "owner": {"login": repository.split("/")[0]}},
                                  **{kind: {"nodes": nodes} for kind, nodes in remarks.items()}})
         return remarks
 
@@ -143,6 +143,22 @@ def test_the_only_session_in_a_checkout_hears_of_prs_without_a_running_opener(la
     laptop.pull_request(9, "No line.", repository="me/orchard")["comments"].append(comment("https://g/9#a"))
     laptop.check()
     assert [message.splitlines()[1:] for message in laptop.heard("keeper")] == [["- me/orchard#9: comment by me, https://g/9#a"]]
+
+
+def test_the_session_that_made_the_branch_hears_of_an_unsigned_pr(laptop: Laptop) -> None:
+    checkout = laptop.folder / "orchard"
+    subprocess.run(["jj", "git", "init", "--colocate", checkout], check=True, capture_output=True)
+    subprocess.run(["git", "-C", checkout, "remote", "add", "github", "https://github.com/me/orchard.git"], check=True)
+    for name in ("picker", "pruner"):
+        laptop.start(name, f"{name}-0000", folder=checkout)
+    owners = [("prune", "picker"), ("prune", "pruner"), ("prune", "unlogged"), ("sow", "gone")]
+    (checkout / "branches.tsv").write_text("".join(f"{branch}\t2027-01-01T00:00:00\t{owner}\tabc\tpurpose\n" for branch, owner in owners))
+    for number, branch in enumerate(("prune", "sow", "water"), start=7):
+        laptop.pull_request(number, "No line.", repository="me/orchard", branch=branch)["comments"].append(comment(f"https://g/{number}#a"))
+    laptop.check()
+    assert [message.splitlines()[1:] for message in laptop.heard("pruner")] == [["- me/orchard#7: comment by me, https://g/7#a"]]
+    assert [sorted(message.splitlines()[1:]) for message in laptop.heard("keeper")] == [[f"- me/orchard#{number}: comment by me, https://g/{number}#a" for number in (8, 9)]]
+    assert laptop.heard("picker") == []
 
 
 @pytest.mark.parametrize(("command", "author", "told"), [
