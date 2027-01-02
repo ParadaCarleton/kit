@@ -2,13 +2,12 @@
 //!
 //! A message names the comment's author and address, and leaves its text out: anybody can comment on a public PR.
 use crate::process::{Outcome, fail, quiet, read};
-use crate::sessions::{Running, running};
+use crate::sessions::{Running, find, running};
 use crate::sign_pr::{commented, signed_by};
+use crate::state;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 pub const HELP: &str = "\
@@ -140,11 +139,6 @@ fn remarks(start: Timestamp, end: Timestamp) -> Outcome<Vec<Notice>> {
     }
 }
 
-/// The session to tell: the one with the PR's session name, else the one with its ID, else `fallback`.
-fn listener<'a>(sessions: &'a [Running], opener: &[String], fallback: Option<&str>) -> Option<&'a Running> {
-    opener.iter().map(String::as_str).chain(fallback).find_map(|name| sessions.iter().find(|session| session.is(name)))
-}
-
 fn message(notices: &[Notice]) -> String {
     let lines: Vec<String> = notices.iter().map(|notice| format!("- {}", notice.line)).collect();
     format!("New comments on pull requests that you opened or look after (from `kit pr-comments`). Read each one before you go on with its pull request. \
@@ -157,7 +151,7 @@ fn deliver(home: &Path, notices: Vec<Notice>, fallback: Option<&str>) -> Outcome
     let mut waiting = Vec::new();
     let mut heard: BTreeMap<&str, (&Running, Vec<Notice>)> = BTreeMap::new();
     for notice in notices {
-        match listener(&sessions, &notice.opener, fallback) {
+        match find(&sessions, notice.opener.iter().map(String::as_str).chain(fallback)) {
             Some(session) if notice.ours && commented(home, &session.session_id, notice.at)? => {}
             Some(session) => heard.entry(&session.session_id).or_insert((session, Vec::new())).1.push(notice),
             None => waiting.push(notice),
@@ -174,27 +168,21 @@ fn deliver(home: &Path, notices: Vec<Notice>, fallback: Option<&str>) -> Outcome
 
 pub fn main(fallback: Option<&str>) -> Outcome {
     let home = std::env::home_dir().ok_or_else(|| fail(1, "kit pr-comments: no home directory"))?;
-    let path = home.join(".local/state/kit/pr-comments.json");
+    let path = state::path(&home, "pr-comments.json");
     let end = Timestamp::now() - SETTLE;
-    let state = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| fail(1, format!("kit pr-comments: {}: {error}", path.display())))?,
-        Err(error) if error.kind() == ErrorKind::NotFound => State { read_to: end, told: BTreeMap::new(), waiting: Vec::new() },
-        Err(error) => return Err(error.into()),
+    let Some(State { read_to, mut told, waiting }) = state::load(&path)? else {
+        return state::save(&path, &State { read_to: end, told: BTreeMap::new(), waiting: Vec::new() });
     };
-    let start = state.read_to - LATE;
-    let mut told = state.told;
+    let start = read_to - LATE;
     told.retain(|_, at| *at >= start);
-    let mut fresh = if path.exists() { remarks(start, end)? } else { Vec::new() };
+    let mut fresh = remarks(start, end)?;
     fresh.retain(|notice| told.insert(notice.url.clone(), notice.at).is_none());
     let new: BTreeSet<String> = fresh.iter().map(|notice| notice.url.clone()).collect();
-    let waiting = deliver(&home, state.waiting.into_iter().chain(fresh).collect(), fallback)?;
+    let waiting = deliver(&home, waiting.into_iter().chain(fresh).collect(), fallback)?;
     let unheard: Vec<&str> = waiting.iter().filter(|notice| new.contains(&notice.url)).map(|notice| notice.line.as_str()).collect();
     if !unheard.is_empty() {
         // A missing desktop must not lose the notices: they stay in the file.
         let _ = quiet(&["notify-send", "-a", "kit", "PR comments wait for a session", &unheard.join("\n")]);
     }
-    fs::create_dir_all(path.parent().expect("a file in the state folder"))?;
-    let staging = path.with_extension("new");
-    fs::write(&staging, serde_json::to_string(&State { read_to: end, told, waiting }).expect("the state has plain fields"))?;
-    Ok(fs::rename(&staging, &path)?)
+    state::save(&path, &State { read_to: end, told, waiting })
 }

@@ -12,15 +12,17 @@ mod new_branch;
 mod pr_comments;
 mod process;
 mod rebase_onto_main;
+mod reminders;
 mod review;
 mod sessions;
 mod sign_pr;
+mod state;
 mod transcripts;
 mod wait_until;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -58,9 +60,9 @@ enum Tool {
         /// Forget and delete each `landed` or `closed` workspace that holds nothing worth keeping
         #[arg(long)]
         prune: bool,
-        /// Write each landed or closed workspace that holds unsaved work to this JSON file
-        #[arg(long, value_name = "FILE", requires = "prune")]
-        kept_file: Option<PathBuf>,
+        /// Tell the owner of each landed or closed workspace that holds unsaved work, or this session when the owner does not run
+        #[arg(long, value_name = "SESSION", requires = "prune")]
+        remind: Option<String>,
     },
     /// Create a jj workspace for a branch and log it, or one for an experiment inside another workspace
     #[command(name = "new_branch", after_help = new_branch::HELP)]
@@ -130,7 +132,7 @@ fn main() -> ExitCode {
         Tool::Transcripts(arguments) => transcripts::main(&arguments),
         Tool::Review { words } => review::main(&words),
         Tool::FindMacdev { connect } => find_macdev::main(connect),
-        Tool::Branches { open, prune, kept_file } => branches::main(open, prune, kept_file.as_deref()),
+        Tool::Branches { open, prune, remind } => branches::main(open, prune, remind.as_deref()),
         Tool::NewBranch(arguments) => new_branch::main(&arguments),
         Tool::Install => install::main(),
         Tool::JjGit { words } => jj_git::main(words),

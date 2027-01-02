@@ -9,10 +9,11 @@
 //! The finished workspaces nested in one go with it. One in use keeps it.
 use crate::checkout::{jj, main_checkout, stamp, trunk};
 use crate::process::{Failure, Outcome, fail, read_in};
+use crate::reminders::{Unsaved, remind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil, tz::TimeZone};
 use rayon::prelude::*;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -41,8 +42,11 @@ A pruned workspace may hold caches, links and byte copies of the main checkout's
 Its nested workspaces go with it when they are finished: clean, without a KEEP label, an open PR, a process inside or a commit
 of the last two days. Their commits stay in the repository.
 
-`--kept-file` writes a JSON file for reminders: each landed or closed workspace that holds unsaved work, with its owner.";
+`--remind SESSION` tells the owner of each landed or closed workspace that holds unsaved work, through `kit tell`. SESSION hears of
+those whose owner does not run. A reminder repeats after a day, then each time at double the age.";
 
+/// The owner of a workspace that `new_branch` did not log.
+const UNLOGGED: &str = "unlogged";
 /// Tool cache folders, at any depth.
 const CACHES: [&str; 6] = [".venv", ".pytest_cache", ".ruff_cache", ".hypothesis", "__pycache__", "__marimo__"];
 /// Path prefixes of files that tools write and nobody reads again.
@@ -649,31 +653,6 @@ impl fmt::Display for Kept {
     }
 }
 
-/// One workspace in the file of `--kept-file`.
-#[derive(Serialize)]
-struct Reminder {
-    name: String,
-    owner: String,
-    folder: PathBuf,
-    reason: String,
-}
-
-impl Reminder {
-    fn new(row: &Row, folder: PathBuf, reason: String) -> Reminder {
-        Reminder { name: row.name.clone(), owner: row.owner.clone(), folder, reason }
-    }
-}
-
-/// Replace `path` in one step: its reader can open it at any moment.
-fn write_reminders(path: &Path, mut reminders: Vec<Reminder>) -> Outcome {
-    reminders.sort_by(|left, right| left.name.cmp(&right.name));
-    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(&mut file, &reminders).map_err(|error| refuse(format_args!("{}: {error}", path.display())))?;
-    file.persist(path).map_err(|error| refuse(format_args!("{}: {error}", path.display())))?;
-    Ok(())
-}
-
 /// Check the classified commit and preserve any new edits or untracked files, other than those of the workspaces in `nested`.
 fn keep_reason(workspace: &Path, root: &Path, expected: &str, nested: &HashSet<&Path>) -> Outcome<Option<Kept>> {
     let working_copy = ["log", "--no-graph", "-r", "@", "-T", "commit_id"];
@@ -727,7 +706,8 @@ struct Pruner<'a> {
     pull_requests: &'a HashMap<String, PullRequest>,
     /// Held from a workspace's last check until jj forgot it.
     forget: Mutex<()>,
-    reminders: Mutex<Vec<Reminder>>,
+    /// The folder of each workspace that holds unsaved work, and what it holds.
+    unsaved: Mutex<Vec<(PathBuf, String)>>,
     /// A failure in one thread stops the prunes of the others.
     failed: AtomicBool,
 }
@@ -835,7 +815,7 @@ impl Pruner<'_> {
             Err(reason) => {
                 eprintln!("kept {}: {reason}", row.name);
                 if let Kept::Unsaved(reason) = reason {
-                    self.reminders.lock().expect("no other prune panicked").push(Reminder::new(row, workspace, reason));
+                    self.unsaved.lock().expect("no other prune panicked").push((workspace, reason));
                 }
                 return Ok((status, Pruning::Kept));
             }
@@ -874,12 +854,18 @@ fn unlogged(root: &Path, workspaces: Vec<Workspace>, rows: &[Row]) -> Outcome<Ve
     let now = stamp();
     pending.into_par_iter().map(|workspace| {
         let base = jj(root, &["log", "--no-graph", "-r", &format!("latest(heads(::{} & (::{trunk} | ::present(main))))", workspace.head), "-T", "commit_id"])?;
-        Ok(Row { name: workspace.name, created: now.clone(), owner: "unlogged".into(), base, purpose: "(not made by new_branch)".into() })
+        Ok(Row { name: workspace.name, created: now.clone(), owner: UNLOGGED.into(), base, purpose: "(not made by new_branch)".into() })
     }).collect()
 }
 
+/// The session that made the workspace in `folder`, or the nearest outer one with a logged owner.
+fn maker<'a>(folder: &'a Path, root: &Path, owner: impl Fn(&str) -> Option<&'a str>) -> &'a str {
+    let inside = folder.strip_prefix(root).unwrap_or(folder);
+    inside.iter().rev().filter_map(|name| owner(name.to_str()?)).find(|owner| *owner != UNLOGGED).unwrap_or(UNLOGGED)
+}
+
 /// Print the table, and prune when `prune` says so.
-fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
+fn list(open: bool, prune: bool, fallback: Option<&str>) -> Outcome {
     let root = main_checkout(&std::env::current_dir()?)?;
     let log = root.join("branches.tsv"); // a checkout without one has only unlogged workspaces
     let mut rows: Vec<Row> = if log.exists() { fs::read_to_string(&log)?.lines().map(Row::parse).collect::<Outcome<_>>()? } else { Vec::new() };
@@ -903,14 +889,15 @@ fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
         live.par_iter().map(|number| (*number, (history.status(&rows[*number].name, &rows[*number].base), Pruning::Untouched))).collect();
     if prune {
         let candidates: Vec<usize> = live.iter().copied().filter(|number| statuses[number].0.state.prunable()).collect();
-        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), reminders: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
+        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), unsaved: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
         let results: Vec<Outcome<(usize, (Status, Pruning))>> = candidates.par_iter().map(|number| Ok((*number, pruner.prune(&rows[*number])?))).collect();
         statuses.extend(results.into_iter().collect::<Outcome<Vec<_>>>()?);
-        if let Some(path) = kept_file {
-            let mut reminders = pruner.reminders.into_inner().expect("no prune panicked");
-            let edited = live.iter().filter(|number| statuses[number].0.state == State::Edited).map(|number| &rows[*number]);
-            reminders.extend(edited.filter_map(|row| Some(Reminder::new(row, folders.get(&row.name)?.clone(), "an uncommitted edit".to_owned()))));
-            write_reminders(path, reminders)?;
+        if let Some(fallback) = fallback {
+            let mut unsaved = pruner.unsaved.into_inner().expect("no prune panicked");
+            let edited = live.iter().filter(|number| statuses[number].0.state == State::Edited);
+            unsaved.extend(edited.filter_map(|number| Some((folders.get(&rows[*number].name)?.clone(), "an uncommitted edit".to_owned()))));
+            let owner = |folder: &Path| maker(folder, &root, |name| Some(rows[*newest.get(name)?].owner.as_str())).to_owned();
+            remind(&root, unsaved.into_iter().map(|(folder, reason)| Unsaved { owner: owner(&folder), folder, reason }).collect(), fallback)?;
         }
     }
     let mut table = vec!["| branch | created | owner | base | status | head | purpose |\n|---|---|---|---|---|---|---|\n".to_owned()];
@@ -928,9 +915,9 @@ fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
     }
 }
 
-pub fn main(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
+pub fn main(open: bool, prune: bool, fallback: Option<&str>) -> Outcome {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(THREADS).build().map_err(refuse)?;
-    pool.install(|| list(open, prune, kept_file))
+    pool.install(|| list(open, prune, fallback))
 }
 
 #[cfg(test)]

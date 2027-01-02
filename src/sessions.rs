@@ -49,6 +49,11 @@ impl Running {
     }
 }
 
+/// The first of `names_or_ids` that runs.
+pub fn find<'a, 'b>(sessions: &'a [Running], names_or_ids: impl IntoIterator<Item = &'b str>) -> Option<&'a Running> {
+    names_or_ids.into_iter().find_map(|name| sessions.iter().find(|session| session.is(name)))
+}
+
 pub fn main(name_or_id: &str, text: &str) -> Outcome {
     let home = std::env::home_dir().ok_or_else(|| fail(1, "kit tell: no home directory"))?;
     let sessions = running(&home);

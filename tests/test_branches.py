@@ -6,11 +6,13 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import Repository
+from conftest import Inboxes, Repository
+
 
 def test_statuses_come_from_copies_named_merges_and_labels(repository: Repository) -> None:
     r = repository
@@ -215,12 +217,35 @@ def test_a_process_in_a_nested_workspace_keeps_its_parent(repository: Repository
     assert "pruned done with nested first\n" in r.run("--prune").stderr
 
 
-def test_the_kept_file_lists_landed_workspaces_with_unsaved_work_and_their_owners(repository: Repository) -> None:
+@pytest.fixture
+def sessions(home: Path, repository: Repository) -> Iterator[Inboxes]:
+    """The sessions `gardener` and `keeper` on the laptop of the repository."""
+    repository.env["HOME"] = str(home)
+    sessions = Inboxes(home)
+    for name in ("gardener", "keeper"):
+        sessions.start(name, f"{name}-id")
+    yield sessions
+    sessions.close()
+
+
+def log_owners(r: Repository, **owners: str) -> None:
+    """Log the workspaces that `new_branch` made."""
+    written = time.strftime("%Y-%m-%dT%H:%M:%S")
+    (r.root / "branches.tsv").write_text("".join(f"{name}\t{written}\t{owner}\t{r.base}\tpurpose\n" for name, owner in owners.items()))
+
+
+def reminded(r: Repository, sessions: Inboxes, *names: str) -> dict[str, list[str]]:
+    """The lines that each session hears from one prune."""
+    done = r.run("--prune", "--remind", "keeper")
+    assert done.returncode == 0, done.stderr
+    return {name: [line for message in sessions.heard(name) for line in message.splitlines()[1:]] for name in names or sessions.inboxes}
+
+
+def test_each_owner_hears_of_its_finished_workspaces_with_unsaved_work(repository: Repository, sessions: Inboxes) -> None:
     r = repository
     for name in ("clean", "noted", "edited", "outer", "busy", "unlanded"):
         r.workspace(name, work=f"{name} work")
-    written = time.strftime("%Y-%m-%dT%H:%M:%S")
-    (r.root / "branches.tsv").write_text(f"noted\t{written}\tgardener\t{r.base}\tpurpose\n")
+    log_owners(r, noted="gardener", outer="gardener", edited="smith")
     r.pull_requests(dict.fromkeys(("clean", "noted", "edited", "outer", "busy"), "CLOSED"))
     write("build/notes.txt")(r, r.path("noted"))
     for name in ("edited", "unlanded"):
@@ -230,27 +255,69 @@ def test_the_kept_file_lists_landed_workspaces_with_unsaved_work_and_their_owner
     (nested / "late.txt").write_text("late\n")
     r.jj("status", at=nested)
     nest(r, "busy", "fresh", when=())
-    kept = r.root.parent / "kept.json"
-    statuses = r.statuses("--prune", "--kept-file", str(kept))
-    assert statuses == {"clean": "closed, pruned", "noted": "closed, kept", "edited": "edited", "outer": "closed, kept", "busy": "closed, kept", "unlanded": "active", "inner": "active", "fresh": "active"}
-    assert json.loads(kept.read_text()) == [
-        {"name": "edited", "owner": "unlogged", "folder": str(r.path("edited")), "reason": "an uncommitted edit"},
-        {"name": "noted", "owner": "gardener", "folder": str(r.path("noted")), "reason": "untracked build/notes.txt"},
-        {"name": "outer", "owner": "unlogged", "folder": str(r.path("outer")), "reason": "nested inner: an uncommitted edit"},
-    ]
-    assert r.run("--kept-file", str(kept)).returncode == 2
+    assert reminded(r, sessions) == {
+        "gardener": [f"- {r.path('noted')} (made by gardener): untracked build/notes.txt", f"- {r.path('outer')} (made by gardener): nested inner: an uncommitted edit"],
+        "keeper": [f"- {r.path('edited')} (made by smith): an uncommitted edit"],
+    }
+    assert not r.path("clean").exists()
+    assert r.run("--remind", "keeper").returncode == 2
 
 
-def test_a_reminder_names_the_folder_of_a_nested_workspace(repository: Repository) -> None:
+def test_a_nested_workspace_counts_as_its_outer_ones_owners(repository: Repository, sessions: Inboxes) -> None:
     r = repository
-    r.workspace("outer", work="outer work")
-    inner = nest(r, "outer", "inner")
-    r.pull_requests({"inner": "CLOSED"})
-    (inner / "late.txt").write_text("late\n")
-    r.jj("status", at=inner)
-    kept = r.root.parent / "kept.json"
-    assert r.statuses("--prune", "--kept-file", str(kept))["inner"] == "edited"
-    assert [reminder["folder"] for reminder in json.loads(kept.read_text())] == [str(inner)]
+    for name in ("outer", "other"):
+        r.workspace(name, work=f"{name} work")
+    log_owners(r, outer="gardener")
+    folders = [nest(r, "outer", "inner"), nest(r, "other", "stray")]
+    r.pull_requests({"inner": "CLOSED", "stray": "CLOSED"})
+    for folder in folders:
+        (folder / "late.txt").write_text("late\n")
+        r.jj("status", at=folder)
+    assert reminded(r, sessions) == {"gardener": [f"- {folders[0]} (made by gardener): an uncommitted edit"], "keeper": [f"- {folders[1]} (made by unlogged): an uncommitted edit"]}
+
+
+def unsaved(r: Repository, name: str) -> Path:
+    """A landed workspace with a note that no commit holds."""
+    r.workspace(name, work=f"{name} work")
+    write("build/notes.txt")(r, r.path(name))
+    return r.path(name)
+
+
+def test_a_reminder_repeats_after_a_day_then_at_double_the_age(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    unsaved(r, "roses")
+    r.pull_requests({"roses": "CLOSED"})
+    log_owners(r, roses="gardener")
+    memory = sessions.folder / ".local/state/kit/reminders.json"
+
+    def hears_after(first: float, last: float) -> bool:
+        """Whether the owner hears again when its first and last reminders came these days ago."""
+        times = {key: (datetime.now(UTC) - timedelta(days=age)).isoformat() for key, age in (("first", first), ("last", last))}
+        memory.write_text(json.dumps({str(r.path("roses")): times, "/elsewhere/lilies": times}))
+        return bool(reminded(r, sessions)["gardener"])
+
+    assert reminded(r, sessions)["gardener"] and not reminded(r, sessions)["gardener"]
+    assert [hears_after(*days) for days in ((0.9, 0.9), (1.1, 1.1), (4.9, 2.9), (4.1, 2.1), (3.9, 1.9))] == [False, True, True, True, False]
+    unsaved(r, "tulips")
+    log_owners(r, roses="gardener", tulips="gardener")
+    r.pull_requests({"roses": "CLOSED", "tulips": "CLOSED"})
+    assert reminded(r, sessions)["gardener"] == [f"- {r.path('tulips')} (made by gardener): untracked build/notes.txt"]
+    for name in ("roses", "tulips"):
+        (r.path(name) / "build/notes.txt").unlink()
+    assert not reminded(r, sessions)["gardener"]
+    assert list(json.loads(memory.read_text())) == ["/elsewhere/lilies"], "only another repository's folder stays in the memory"
+
+
+def test_a_folder_waits_while_no_session_can_hear_of_it(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    unsaved(r, "roses")
+    r.pull_requests({"roses": "CLOSED"})
+    (sessions.folder / ".claude/sessions/gardener.json").unlink()
+    sessions.inboxes["keeper"].close()
+    assert reminded(r, sessions, "gardener") == {"gardener": []}
+    sessions.start("baker", "baker-id")
+    log_owners(r, roses="baker")
+    assert len(reminded(r, sessions, "baker")["baker"]) == 1
 
 
 def test_a_folder_beside_the_nested_workspaces_keeps_their_parent(repository: Repository) -> None:

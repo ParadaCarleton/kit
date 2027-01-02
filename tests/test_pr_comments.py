@@ -2,15 +2,13 @@
 
 import json
 import os
-import socket
 import subprocess
-import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import LINKS
+from conftest import LINKS, Inboxes
 
 GARDENER, BAKER, KEEPER = (f"{digit * 8}-1111-2222-3333-444444444444" for digit in "abc")
 
@@ -19,39 +17,16 @@ def stamp(age: timedelta) -> str:
     return (datetime.now(UTC) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class Laptop:
+class Laptop(Inboxes):
     """A home folder with running sessions, and a GitHub that serves this account's PRs."""
 
     def __init__(self, folder: Path) -> None:
-        self.folder = folder
-        self.inboxes: dict[str, socket.socket] = {}
+        super().__init__(folder)
         self.pages: list[list[dict[str, object]]] = [[]]
-        (folder / ".claude/sessions").mkdir(parents=True)
         (folder / "gh").write_text(f'#!/bin/sh\nfor word; do case "$word" in after=*) cat "{folder}/page-${{word#after=}}.json"; exit ;; esac; done\ncat {folder}/page-0.json\n')
         (folder / "notify-send").write_text(f'#!/bin/sh\nprintf "%s\\n" "$4" >> {folder}/desktop\n')
         for tool in ("gh", "notify-send"):
             (folder / tool).chmod(0o755)
-
-    def start(self, name: str, session: str, *, pid: int | None = None) -> None:
-        """Register a session of the process `pid`, or of this one, and listen on its inbox."""
-        path = self.folder / f"{name}.sock"
-        self.inboxes[name] = socket.socket(socket.AF_UNIX)
-        self.inboxes[name].bind(str(path))
-        self.inboxes[name].listen()
-        self.inboxes[name].setblocking(False)
-        entry = {"pid": pid or os.getpid(), "sessionId": session, "name": name, "messagingSocketPath": str(path)}
-        (self.folder / f".claude/sessions/{name}.json").write_text(json.dumps(entry))
-
-    def heard(self, name: str) -> list[str]:
-        """The messages that wait in the inbox of `name`."""
-        messages = []
-        while True:
-            try:
-                connection, _ = self.inboxes[name].accept()
-            except BlockingIOError:
-                return messages
-            with connection, connection.makefile() as lines:
-                messages += [json.loads(line)["message"]["content"] for line in lines]
 
     def pull_request(self, number: int, body: str, *, repository: str = "me/garden", age: timedelta = timedelta(minutes=2), page: int = 0) -> dict[str, list[dict[str, object]]]:
         """List a PR, and return its lists of comments and reviews."""
@@ -84,16 +59,14 @@ def comment(address: str, *, by: str | None = "me", age: timedelta = timedelta(m
 
 
 @pytest.fixture
-def laptop() -> Iterator[Laptop]:
-    """A laptop whose first pass is done. The path of a socket must be short, so the folder is not pytest's."""
-    with tempfile.TemporaryDirectory() as folder:
-        laptop = Laptop(Path(folder))
-        laptop.start("gardener", GARDENER)
-        laptop.start("keeper", KEEPER)
-        laptop.check()
-        yield laptop
-        for inbox in laptop.inboxes.values():
-            inbox.close()
+def laptop(home: Path) -> Iterator[Laptop]:
+    """A laptop whose first pass is done."""
+    laptop = Laptop(home)
+    laptop.start("gardener", GARDENER)
+    laptop.start("keeper", KEEPER)
+    laptop.check()
+    yield laptop
+    laptop.close()
 
 
 def test_tell_reaches_a_session_by_its_name_and_its_id(laptop: Laptop) -> None:
