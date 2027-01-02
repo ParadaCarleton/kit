@@ -44,7 +44,7 @@ of the last two days. Their commits stay in the repository.
 `--kept-file` writes a JSON file for reminders: each landed or closed workspace that holds unsaved work, with its owner.";
 
 /// Tool cache folders, at any depth.
-const CACHES: [&str; 5] = [".venv", ".pytest_cache", ".ruff_cache", ".hypothesis", "__pycache__"];
+const CACHES: [&str; 6] = [".venv", ".pytest_cache", ".ruff_cache", ".hypothesis", "__pycache__", "__marimo__"];
 /// Path prefixes of files that tools write and nobody reads again.
 const DISPOSABLE: [&str; 5] = [".jj/", ".git/", ".scratch/gq-agent-notices/", ".claude/summaries/", ".codex/.hooks.json.backup-"];
 static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(REJECTED|MEASUREMENT|ABANDONED|KEEP)\b").expect("a literal pattern"));
@@ -885,6 +885,7 @@ fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
     let mut rows: Vec<Row> = if log.exists() { fs::read_to_string(&log)?.lines().map(Row::parse).collect::<Outcome<_>>()? } else { Vec::new() };
     let workspaces = workspaces(&root)?;
     report_missing_folders(&root, &workspaces)?;
+    let folders: HashMap<String, PathBuf> = workspaces.iter().filter_map(|workspace| Some((workspace.name.clone(), workspace.root.clone()?))).collect();
     let adopted = unlogged(&root, workspaces, &rows)?;
     if prune && !adopted.is_empty() {
         let lines: Vec<String> = adopted.iter().map(|row| [&row.name, &row.created, &row.owner, &row.base, &row.purpose].map(String::as_str).join("\t") + "\n").collect();
@@ -908,7 +909,7 @@ fn list(open: bool, prune: bool, kept_file: Option<&Path>) -> Outcome {
         if let Some(path) = kept_file {
             let mut reminders = pruner.reminders.into_inner().expect("no prune panicked");
             let edited = live.iter().filter(|number| statuses[number].0.state == State::Edited).map(|number| &rows[*number]);
-            reminders.extend(edited.map(|row| Reminder::new(row, root.join(".worktrees").join(&row.name), "an uncommitted edit".to_owned())));
+            reminders.extend(edited.filter_map(|row| Some(Reminder::new(row, folders.get(&row.name)?.clone(), "an uncommitted edit".to_owned()))));
             write_reminders(path, reminders)?;
         }
     }
