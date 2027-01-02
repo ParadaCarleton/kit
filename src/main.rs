@@ -66,7 +66,7 @@ enum Tool {
     Install,
     /// Commit the named Markdown files straight onto main and push them
     MainCommit { message: String, files: Vec<String> },
-    /// Land one reviewed PR on main
+    /// Merge one reviewed PR into main at its reviewed commit, retarget its stacked PRs and delete its branch
     LandPr {
         #[arg(value_parser = clap::value_parser!(u32))]
         pr: u32,
