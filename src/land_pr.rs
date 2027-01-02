@@ -81,11 +81,13 @@ fn julia_channel(base: &str) -> Outcome<String> {
     }
 }
 
-/// Whether the comment `verdict` is a `Claude review: PASS` that names the commit `head`.
+/// Whether the comment `verdict` is a `Claude review: PASS` of the commit `head`: the one after `Commit read:`, or else the first
+/// that it names. A later one can be a base or an earlier faulty version.
 fn passes(verdict: &str, head: &str) -> bool {
     let commit = Regex::new(r"\b[0-9a-f]{7,40}\b").expect("a literal pattern");
+    let covered = verdict.split_once("Commit read:").map_or(verdict, |(_, rest)| rest);
     let first = verdict.strip_prefix("Claude review:").and_then(|text| text.split_whitespace().next());
-    first.is_some_and(|word| word.trim_end_matches(|mark: char| mark.is_ascii_punctuation()) == "PASS") && commit.find_iter(verdict).any(|name| head.starts_with(name.as_str()))
+    first.is_some_and(|word| word.trim_end_matches(|mark: char| mark.is_ascii_punctuation()) == "PASS") && commit.find(covered).is_some_and(|name| head.starts_with(name.as_str()))
 }
 
 /// Require a review record. On main that is a `Review:` comment, which names a reviewer of another model family. On another trunk
@@ -238,10 +240,10 @@ mod tests {
     #[test]
     fn a_pass_counts_for_the_commit_it_names() {
         let head = "4be1f00d".repeat(5);
-        for verdict in ["Claude review: PASS at 4be1f00d", "Claude review: PASS (4be1f00)", "Claude review: PASS.\n\nCovers 4be1f00d4be1.", "Claude review: PASS — `4be1f00d`"] {
+        for verdict in ["Claude review: PASS at 4be1f00d", "Claude review: PASS (4be1f00)", "Claude review: PASS.\n\nCovers 4be1f00d4be1.", "Claude review: PASS — `4be1f00d`", "Claude review: PASS\n\nOn base 1234567.\n\nCommit read: 4be1f00d, not 7654321."] {
             assert!(passes(verdict, &head), "{verdict}");
         }
-        for verdict in ["", "Claude review: PASS", "Claude review: PASS at 0000000", "Claude review: PASS at 4be1", "Claude review: PASSABLE 4be1f00d", "Claude review: CHANGES NEEDED 4be1f00d", "Claude review: NOT PASS 4be1f00d"] {
+        for verdict in ["", "Claude review: PASS", "Claude review: PASS at 0000000", "Claude review: PASS at 4be1", "Claude review: PASSABLE 4be1f00d", "Claude review: CHANGES NEEDED 4be1f00d", "Claude review: NOT PASS 4be1f00d", "Claude review: PASS at 1234567, which cures 4be1f00d", "Claude review: PASS\n\nCommit read: 1234567. The fault of 4be1f00d is gone."] {
             assert!(!passes(verdict, &head), "{verdict}");
         }
     }
