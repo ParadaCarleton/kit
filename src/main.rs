@@ -7,6 +7,7 @@ mod github;
 mod install;
 mod jj_git;
 mod land_pr;
+mod leftovers;
 mod main_commit;
 mod new_branch;
 mod pr_comments;

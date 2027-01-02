@@ -8,6 +8,7 @@
 //! Preserve uncommitted edits and untracked files outside the disposable set.
 //! The finished workspaces nested in one go with it. One in use keeps it.
 use crate::checkout::{jj, main_checkout, stamp, trunk};
+use crate::leftovers;
 use crate::process::{Failure, Outcome, fail, read_in};
 use crate::reminders::{Unsaved, remind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil, tz::TimeZone};
@@ -41,6 +42,7 @@ Status, from the workspace's latest non-empty commit:
 A pruned workspace may hold caches, links and byte copies of the main checkout's files. A kept one prints its reason.
 Its nested workspaces go with it when they are finished: clean, without a KEEP label, an open PR, a process inside or a commit
 of the last two days. Their commits stay in the repository.
+A prune also deletes the folder that a forgotten workspace left, when commits hold all its files.
 
 `--remind SESSION` tells the owner of each landed or closed workspace that holds unsaved work, through `kit tell`. SESSION hears of
 those whose owner does not run. A reminder repeats after a day, then each time at double the age.";
@@ -59,7 +61,7 @@ const NESTED_REST: SignedDuration = SignedDuration::from_hours(48);
 /// Each thread waits on its own jj process.
 const THREADS: usize = 8;
 
-fn refuse(message: impl fmt::Display) -> Failure {
+pub fn refuse(message: impl fmt::Display) -> Failure {
     fail(1, format!("branches: {message}"))
 }
 
@@ -105,14 +107,14 @@ fn made(workspace: &Path) -> Outcome<Option<civil::DateTime>> {
 
 /// The repository that the `.jj/repo` pointer of the workspace in `directory` names. The pointer is relative: after a move to
 /// another depth it names nothing, or the pointer of another workspace.
-fn store(directory: &Path) -> io::Result<PathBuf> {
+pub fn store(directory: &Path) -> io::Result<PathBuf> {
     let metadata = directory.join(".jj");
     let store = metadata.join(fs::read_to_string(metadata.join("repo"))?.trim()).canonicalize()?;
     if store.is_dir() { Ok(store) } else { Err(io::ErrorKind::NotADirectory.into()) }
 }
 
 /// Collect the workspace folders in the `.worktrees` of `checkout` and, nested, in theirs. A linked `.worktrees` can lead back here.
-fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
+pub fn worktrees(checkout: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     let folder = checkout.join(".worktrees");
     if folder.is_symlink() || !folder.is_dir() {
         return Ok(());
@@ -235,7 +237,7 @@ type Place = usize;
 type Places = Vec<bool>;
 
 #[derive(Deserialize)]
-struct Workspace {
+pub struct Workspace {
     name: String,
     root: Option<PathBuf>,
     head: String,
@@ -249,7 +251,7 @@ fn parse_workspace(line: &str) -> Outcome<Workspace> {
 
 /// Read the workspace identity from the folder's own jj metadata.
 /// Run the jj of the checkout `root`: a tool manager can give each folder the version that its files pin.
-fn current_workspace(root: &Path, folder: &Path) -> Outcome<Option<Workspace>> {
+pub fn current_workspace(root: &Path, folder: &Path) -> Outcome<Option<Workspace>> {
     let template = format!("if(self.current_workspace(), {WORKSPACE_RECORD})");
     let folder = folder.to_str().ok_or_else(|| refuse(format_args!("{} is not UTF-8", folder.display())))?;
     let line = jj(root, &["--repository", folder, "workspace", "list", "-T", &template])?;
@@ -585,7 +587,7 @@ impl fmt::Display for Pruning {
 
 /// Collect untracked files and links below `folder`, including ignored files.
 /// Skip the workspaces in `nested`. Return an error for an unreadable folder.
-fn untracked(workspace: &Path, folder: &Path, tracked: &HashSet<PathBuf>, nested: &HashSet<&Path>, found: &mut Vec<PathBuf>) -> io::Result<()> {
+pub fn untracked(workspace: &Path, folder: &Path, tracked: &HashSet<PathBuf>, nested: &HashSet<&Path>, found: &mut Vec<PathBuf>) -> io::Result<()> {
     let named = |error: io::Error| io::Error::new(error.kind(), format!("branches: {}: {error}", folder.display()));
     for entry in fs::read_dir(folder).map_err(named)? {
         let entry = entry.map_err(named)?;
@@ -619,7 +621,7 @@ fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
 }
 
 /// Allow known caches, links, and byte copies of the main checkout's files. A main-checkout link into a workspace holds no second copy.
-fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
+pub fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
     let cached = path.parent().is_some_and(|folder| folder.iter().any(|part| CACHES.iter().any(|cache| part == *cache)));
     let (copy, original) = (workspace.join(path), root.join(path));
     let name = format!("{}/", path.display()); // `.git` can be a file
@@ -631,7 +633,7 @@ fn disposable(path: &Path, workspace: &Path, root: &Path) -> io::Result<bool> {
 
 /// Why a workspace keeps its folder.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Kept {
+pub enum Kept {
     /// Files or edits that no commit holds. Their owner may have forgotten them.
     Unsaved(String),
     InUse(String),
@@ -694,7 +696,7 @@ struct OwnCommit {
 }
 
 /// Whether a process of this user has its working directory in `folder`.
-fn occupied(folder: &Path) -> Outcome<bool> {
+pub fn occupied(folder: &Path) -> Outcome<bool> {
     let processes = fs::read_dir("/proc").map_err(|error| refuse(format_args!("/proc: {error}")))?;
     // a process can end during the read, and those of other users hide their folder
     Ok(processes.filter_map(|process| fs::read_link(process.ok()?.path().join("cwd")).ok()).any(|cwd| cwd.starts_with(folder)))
@@ -706,6 +708,8 @@ struct Pruner<'a> {
     pull_requests: &'a HashMap<String, PullRequest>,
     /// Held from a workspace's last check until jj forgot it.
     forget: Mutex<()>,
+    /// The folders of forgotten workspaces that stay.
+    leftovers: &'a [(PathBuf, Kept)],
     /// The folder of each workspace that holds unsaved work, and what it holds.
     unsaved: Mutex<Vec<(PathBuf, String)>>,
     /// A failure in one thread stops the prunes of the others.
@@ -759,6 +763,9 @@ impl Pruner<'_> {
         let nested: Vec<(Workspace, PathBuf)> = workspaces(self.root)?.into_iter()
             .filter_map(|workspace| workspace.root.clone().filter(|path| path.starts_with(&inside) && path.is_dir()).map(|path| (workspace, path))).collect();
         let folders: HashSet<&Path> = nested.iter().map(|(_, path)| path.as_path()).collect();
+        if let Some((leftover, _)) = self.leftovers.iter().find(|(leftover, _)| leftover.starts_with(&inside)) {
+            return Ok(Err(Kept::InUse(format!("the forgotten {} stays", leftover.display()))));
+        }
         if let Some(reason) = keep_reason(directory, self.root, expected, &folders)? {
             return Ok(Err(reason));
         }
@@ -889,13 +896,18 @@ fn list(open: bool, prune: bool, fallback: Option<&str>) -> Outcome {
         live.par_iter().map(|number| (*number, (history.status(&rows[*number].name, &rows[*number].base), Pruning::Untouched))).collect();
     if prune {
         let candidates: Vec<usize> = live.iter().copied().filter(|number| statuses[number].0.state.prunable()).collect();
-        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), unsaved: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
+        let leftovers = leftovers::clear(&root, &folders.values().map(PathBuf::as_path).collect())?;
+        let pruner = Pruner { root: &root, pull_requests: &pull_requests, forget: Mutex::new(()), leftovers: &leftovers, unsaved: Mutex::new(Vec::new()), failed: AtomicBool::new(false) };
         let results: Vec<Outcome<(usize, (Status, Pruning))>> = candidates.par_iter().map(|number| Ok((*number, pruner.prune(&rows[*number])?))).collect();
         statuses.extend(results.into_iter().collect::<Outcome<Vec<_>>>()?);
         if let Some(fallback) = fallback {
             let mut unsaved = pruner.unsaved.into_inner().expect("no prune panicked");
             let edited = live.iter().filter(|number| statuses[number].0.state == State::Edited);
             unsaved.extend(edited.filter_map(|number| Some((folders.get(&rows[*number].name)?.clone(), "an uncommitted edit".to_owned()))));
+            unsaved.extend(leftovers.into_iter().filter_map(|(folder, kept)| match kept {
+                Kept::Unsaved(reason) => Some((folder, format!("its workspace was forgotten, and {reason}"))),
+                Kept::InUse(_) => None,
+            }));
             let owner = |folder: &Path| maker(folder, &root, |name| Some(rows[*newest.get(name)?].owner.as_str())).to_owned();
             remind(&root, unsaved.into_iter().map(|(folder, reason)| Unsaved { owner: owner(&folder), folder, reason }).collect(), fallback)?;
         }

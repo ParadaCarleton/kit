@@ -593,3 +593,68 @@ def test_a_run_inside_a_workspace_lists_the_whole_repository(repository: Reposit
     (repository.root / "branches.tsv").write_text("".join(f"{name}\t2099-01-01T00:00:00\towner\t{repository.base}\tpurpose\n" for name in ("inside", "other")))
     assert repository.run(at=inside).stdout == repository.run().stdout
     assert set(repository.statuses()) == {"inside", "other"}
+
+
+def forgotten(r: Repository, folder: Path, name: str) -> Path:
+    """Forget the workspace `name` and leave its folder."""
+    r.jj("workspace", "forget", name)
+    assert folder.is_dir()
+    return folder
+
+
+def test_a_prune_deletes_a_forgotten_folder_whose_files_are_all_in_commits(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    r.workspace("outer", work="outer work")
+    r.pull_requests({"outer": "CLOSED"})
+    write(".venv/pyvenv.cfg")(r, r.workspace("alone", work="alone work"))
+    forgotten(r, r.path("alone"), "alone")
+    inner = forgotten(r, nest(r, "outer", "inner"), "inner")
+    done = r.run("--prune", "--remind", "keeper")
+    assert done.returncode == 0, done.stderr
+    assert not r.path("alone").exists() and not inner.exists() and not r.path("outer").exists()
+    assert sessions.heard("gardener") == sessions.heard("keeper") == []
+
+
+def test_a_forgotten_folder_with_content_in_no_commit_stays_and_its_owner_hears(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    r.workspace("outer", work="outer work")
+    log_owners(r, outer="gardener")
+    r.pull_requests({"outer": "CLOSED"})
+    inner = nest(r, "outer", "inner")
+    write("build/notes.txt")(r, inner)
+    write("build/other.txt")(r, inner)
+    forgotten(r, inner, "inner")
+    assert reminded(r, sessions) == {"gardener": [f"- {inner} (made by gardener): its workspace was forgotten, and no commit holds build/notes.txt and 1 more"], "keeper": []}
+    assert (inner / "build/notes.txt").is_file() and r.path("outer").is_dir()
+
+
+def test_a_hidden_commit_saves_no_file_of_a_forgotten_folder(repository: Repository, sessions: Inboxes) -> None:
+    """jj's cleanup can delete the files of an abandoned commit."""
+    r = repository
+    folder = r.workspace("dropped", work="dropped work")
+    dropped = r.commit("dropped@-")
+    forgotten(r, folder, "dropped")
+    r.jj("abandon", dropped)
+    assert reminded(r, sessions)["keeper"] == [f"- {folder} (made by unlogged): its workspace was forgotten, and no commit holds dropped.txt"]
+
+
+def test_a_forgotten_folder_in_use_stays(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    outer = r.workspace("outer", work="outer work")
+    inner = nest(r, "outer", "inner", when=())
+    forgotten(r, outer, "outer")
+    busy = forgotten(r, r.workspace("busy", work="busy work"), "busy")
+    with subprocess.Popen(["sleep", "60"], cwd=busy) as process:
+        done = r.run("--prune", "--remind", "keeper")
+        process.kill()
+    assert f"kept {busy}, whose workspace was forgotten: a process runs in it\n" in done.stderr
+    assert f"kept {outer}, whose workspace was forgotten: it holds another workspace's folder\n" in done.stderr
+    assert inner.is_dir() and busy.is_dir() and sessions.heard("keeper") == []
+
+
+def test_a_prune_leaves_another_repositorys_folder_alone(repository: Repository, sessions: Inboxes) -> None:
+    r = repository
+    r.jj("git", "init", str(r.path("clone")))
+    forgotten(r, r.workspace("alone", work="alone work"), "alone")
+    assert reminded(r, sessions)["keeper"] == []
+    assert r.path("clone").is_dir() and not r.path("alone").exists()
